@@ -1,6 +1,10 @@
-# Spawn Point
+<p align="center">
+  <img src="docs/assets/banner.png" alt="Spawn Point" width="640">
+</p>
 
-**Turn a PC into a [Spawn](https://www.spawn.co/) console.** Spawn Point installs onto a computer, signs in by itself and opens Spawn full screen. You can play, browse and change settings with just a game controller. It updates itself over the internet.
+<p align="center"><b>Turn a PC into a <a href="https://www.spawn.co/">Spawn</a> console.</b></p>
+
+Spawn Point installs onto a computer, signs in by itself and opens Spawn full screen. You can play, browse and change settings with just a game controller. It updates itself over the internet.
 
 > Spawn Point is a community console build powered by [Omarchy](https://omarchy.org/). It is not an official Spawn product.
 
@@ -53,3 +57,7 @@ Spawn Point checks for updates every few hours: Spawn itself, Spawn Point and th
 ## For developers
 
 Building the ISO, the security model, internals and tests are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Publishing updates is covered in [docs/notes/L-ota-updates.md](docs/notes/L-ota-updates.md).
+
+<p align="center">
+  <img src="docs/assets/logo.png" alt="Spawn Point logo" width="120">
+</p>
