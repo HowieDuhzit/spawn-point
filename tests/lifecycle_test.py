@@ -92,7 +92,11 @@ if name == 'snapper':
 if name == 'checkupdates':
     c = sc.get('checkupdates', {'rc': 2, 'out': ''}); print(c['out'], end=''); sys.exit(c['rc'])
 if name == 'pacman':
-    assert args == ['-Syu', '--noconfirm'], args
+    # Omarchy's guard hook refuses an unmarked upgrade; keyrings come first.
+    assert os.environ.get('OMARCHY_UPDATE_PACMAN') == '1', 'pacman without the Omarchy update marker'
+    if args == ['-Sy', '--needed', '--noconfirm', 'archlinux-keyring', 'omarchy-keyring']:
+        sys.exit(0)
+    assert args == ['-Su', '--noconfirm'], args
     sys.exit(sc.get('pacman_rc', 0))
 if name == 'systemctl':
     if 'is-active' in args:
@@ -151,6 +155,12 @@ if name == 'bash':
     sys.exit(0)
 if name == 'setpriv':
     rest = args[args.index('--') + 1:]
+    if os.path.basename(rest[0]) == 'systemctl':
+        # systemctl --user as the kiosk account, over its own session bus.
+        assert os.path.dirname(rest[0]) == os.path.dirname(os.path.abspath(sys.argv[0])), rest
+        assert rest[1] == '--user' and '--reuid=1001' in args, args
+        assert os.environ.get('DBUS_SESSION_BUS_ADDRESS') == 'unix:path=/run/user/1001/bus', os.environ
+        os.execv(rest[0], rest)
     inside(rest[0])
     os.execv(rest[0], rest)
 sys.exit(f'stub {name}: unexpected {args}')
@@ -454,7 +464,7 @@ try:
     assert st['spawn']['available'] == '0.7.50' and st['spawn']['staged'] is True, st
     new = w.sys / 'opt/spawn.new'
     assert mode(new / 'chrome-sandbox') == 0o4755 and mode(new / 'spawn-desktop') == 0o755
-    priv = [c['args'] for c in w.calls('setpriv')][-1]
+    priv = [c['args'] for c in w.calls('setpriv') if '--reuid=65534' in c['args']][-1]
     assert priv[:4] == ['--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs'], priv
     # OS updates/rollbacks must never erase the kiosk profile or browser caches.
     cache_canary = w.sys / 'home/spawn/.config/@spawn/desktop/Cache/preserved-test'
@@ -625,6 +635,18 @@ try:
     ok(w.run(UPDATE, 'check'))
     assert w.status('update')['point']['staged'] is True
 
+    # Spawn Point lands, then pacman fails: the status still says what was installed.
+    w = World(base, 'pointpac', 'HEALTH_TIMEOUT_MINUTES=0.01\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n')
+    bake_point(w.sys)
+    w.scenario.update({'checkupdates': {'rc': 0, 'out': 'mesa 26.0.1-1 -> 26.0.2-1\n'}, 'pacman_rc': 1})
+    point_publish(w, '1.1.0', new_files)
+    ok(w.run(UPDATE, 'check'))
+    r = w.run(UPDATE, 'apply')
+    st = w.status('update')
+    assert r.returncode == 1 and 'pacman upgrade failed' in st['error'], (r, st)
+    assert st['point']['current'] == '1.1.0' and not st['point']['staged'], st
+    assert 'Spawn Point 1.1.0 installed' in st['message'] and st['system']['rebootRequired'], st
+
     # ── system update, then boot health ─────────────────────────────────────
     sysconf = 'HEALTH_TIMEOUT_MINUTES=0.01\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n'
     pending = {'rc': 0, 'out': 'linux-omarchy 7.2.8-1 -> 7.2.9-1\nmesa 26.0.1-1 -> 26.0.2-1\n'}
@@ -635,7 +657,7 @@ try:
     assert w.status('update')['system']['pending'] == 2
     ok(w.run(UPDATE, 'apply'))
     order = [c['tool'] for c in w.calls() if c['tool'] in ('snapper', 'pacman')]
-    assert order == ['snapper', 'snapper', 'pacman', 'snapper'], order  # list-configs, pre, -Syu, post
+    assert order == ['snapper', 'snapper', 'pacman', 'pacman', 'snapper'], order  # list-configs, pre, keyrings, -Su, post
     pre = [c['args'] for c in w.calls('snapper') if '--print-number' in c['args']][0]
     assert '--type' in pre and pre[pre.index('--type') + 1] == 'pre'
     health = json.loads((w.sys / 'var/lib/spawn-point/update/health-pending.json').read_text())
@@ -685,7 +707,7 @@ try:
     w.scenario['spawn_active'] = 'active'
     w.save()
     ok(w.run(UPDATE, 'auto'))
-    assert len(w.calls('pacman')) == calls_before + 1, 'newer packages should be tried'
+    assert len(w.calls('pacman')) == calls_before + 2, 'newer packages should be tried'
 
     # healthy update boot: marker cleared, no reboot
     w = World(base, 'healthy', 'HEALTH_TIMEOUT_MINUTES=0.05\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n')
@@ -700,7 +722,12 @@ try:
     # ── every scenario stayed inside the seam ───────────────────────────────
     for log in base.glob('*/stub.log'):
         for line in log.read_text().splitlines():
-            assert json.loads(line)['tool'] in names
+            row = json.loads(line)
+            assert row['tool'] in names
+            # --machine=spawn@.host needs systemd-machined, which the image doesn't run.
+            assert not any(a.startswith('--machine') for a in row['args']), row
+            if row['tool'] == 'systemctl' and '--user' in row['args']:
+                assert row['args'][0] == '--user', ('user manager reached without setpriv', row)
     print_units = []
     for unit in sorted(UNITS.glob('spawn-*')):
         text = unit.read_text()

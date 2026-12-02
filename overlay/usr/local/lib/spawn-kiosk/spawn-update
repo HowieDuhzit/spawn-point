@@ -37,6 +37,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import struct
@@ -100,9 +101,11 @@ class Seam:
 SEAM = None
 
 
-def run(name, *args, check=True, capture=True, cwd=None, timeout=None, stdin=None):
+def run(name, *args, check=True, capture=True, cwd=None, timeout=None, stdin=None, env=None):
     argv = [SEAM.tool(name), *map(str, args)]
+    extra = env or {}
     env = {'PATH': SEAM.bindir} if SEAM.test else {'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C.UTF-8'}
+    env.update(extra)
     if SEAM.test:
         env.update({k: v for k, v in os.environ.items() if k.startswith('STUB_')})
         env[ROOT_ENV] = os.environ[ROOT_ENV]
@@ -485,9 +488,25 @@ def stage_spawn(manifest):
     os.unlink(appimage)
 
 
+def kiosk_systemctl(*args):
+    """systemctl --user in the kiosk account's own manager. As that user, over
+    its session bus: `--machine=spawn@.host` needs systemd-machined, which the
+    image doesn't run, so that form never connects."""
+    try:
+        entry = pwd.getpwnam('spawn')
+        uid, gid = entry.pw_uid, entry.pw_gid
+    except KeyError:
+        if not SEAM.test:
+            return subprocess.CompletedProcess([], 1, '', 'no spawn user')
+        uid = gid = 1001
+    runtime = f'/run/user/{uid}'
+    return run('setpriv', f'--reuid={uid}', f'--regid={gid}', '--init-groups', '--',
+               SEAM.tool('systemctl'), '--user', *args, check=False, timeout=60,
+               env={'XDG_RUNTIME_DIR': runtime, 'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus'})
+
+
 def spawn_running():
-    out = run('systemctl', '--user', '--machine=spawn@.host', 'is-active', 'spawn-app.service', check=False)
-    return out.stdout.strip() == 'active'
+    return kiosk_systemctl('is-active', 'spawn-app.service').stdout.strip() == 'active'
 
 
 def wait_stable(probe, timeout, stable, poll):
@@ -508,7 +527,7 @@ def wait_stable(probe, timeout, stable, poll):
 
 
 def restart_spawn():
-    run('systemctl', '--user', '--machine=spawn@.host', 'restart', 'spawn-app.service', check=False)
+    kiosk_systemctl('restart', 'spawn-app.service')
 
 
 def apply_spawn(values):
@@ -698,10 +717,11 @@ def upgrade_set_id(lines):
     return hashlib.sha256('\n'.join(lines).encode()).hexdigest()
 
 
-def apply_root(lines, point):
+def apply_root(lines, point, done):
     """System packages and a Spawn Point release under one snapper pre-snapshot
     and one armed boot-health check, so a failed boot rolls back both.
-    Returns (what was done, what was refused)."""
+    Appends what finished to done (kept even if a later step fails); returns
+    what was refused."""
     hold = read_json(P(HOLD)) or {}
     refused = []
     if lines and hold.get('upgrade_set') == upgrade_set_id(lines):
@@ -713,7 +733,7 @@ def apply_root(lines, point):
     if not lines and not point:
         if refused:
             raise Refused('; '.join(refused))
-        return [], []
+        return []
     configs = run('snapper', '--csvout', 'list-configs').stdout.splitlines()
     if not any(line.split(',')[0] == 'root' for line in configs[1:]):
         raise Refused('snapper has no root config, so an update could not be rolled back')
@@ -727,7 +747,6 @@ def apply_root(lines, point):
                                   'upgrade_set': upgrade_set_id(lines) if lines else None,
                                   'point_version': point['version'] if point else None,
                                   'evaluations': []}, 0o600)
-    done = []
     try:
         if point:
             status('update', state='updating-system', message=f'installing Spawn Point {point["version"]}')
@@ -735,14 +754,21 @@ def apply_root(lines, point):
             done.append(f'Spawn Point {point["version"]} installed')
         if lines:
             status('update', state='updating-system', message=f'installing {len(lines)} system updates')
-            result = run('pacman', '-Syu', '--noconfirm', check=False, capture=False, timeout=6 * 3600)
+            # OMARCHY_UPDATE_PACMAN=1 is how omarchy-update-pacman marks a
+            # sanctioned upgrade; Omarchy's pacman guard hook refuses a bare
+            # -Syu. Signing keys first, as omarchy-update-keyring does.
+            sanctioned = {'OMARCHY_UPDATE_PACMAN': '1'}
+            keyrings = run('pacman', '-Sy', '--needed', '--noconfirm', 'archlinux-keyring', 'omarchy-keyring',
+                           check=False, capture=False, timeout=3600, env=sanctioned)
+            result = keyrings if keyrings.returncode else run(
+                'pacman', '-Su', '--noconfirm', check=False, capture=False, timeout=6 * 3600, env=sanctioned)
             if result.returncode != 0:
-                raise RuntimeError(f'pacman -Syu failed ({result.returncode}); the next boot is checked and can roll back')
+                raise RuntimeError(f'pacman upgrade failed ({result.returncode}); the next boot is checked and can roll back')
             done.append('system updated')
     finally:
         run('snapper', '-c', 'root', 'create', '--type', 'post', '--pre-number', pre,
             '--cleanup-algorithm', 'number', '--description', 'spawn-point system update', check=False)
-    return done, refused
+    return refused
 
 
 # ── update commands ─────────────────────────────────────────────────────────
@@ -835,21 +861,20 @@ def cmd_apply(values, include_spawn=True):
             lines = pending_upgrades()
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             errors.append(str(error))
+    finished = []
     try:
-        finished, refused = apply_root(lines, point)
-        errors.extend(refused)
-        done.extend(finished)
-        if finished:
-            done.append('restart to finish')
-            system = {'rebootRequired': True, 'held': False, **({'pending': 0} if lines else {})}
-            status('update', system=system,
-                   point={'current': installed_point().get('version'), 'available': None, 'staged': False})
+        errors.extend(apply_root(lines, point, finished))
     except Refused as refusal:
         errors.append(str(refusal))
         status('update', system={'held': 'system updates were rolled back' in str(refusal)})
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         errors.append(str(error))
         status('update', system={'rebootRequired': True})
+    if point and installed_point().get('version') == point['version']:
+        status('update', point={'current': point['version'], 'available': None, 'staged': False})
+    if finished:
+        done.extend(finished + ['restart to finish'])
+        status('update', system={'rebootRequired': True, 'held': False, **({'pending': 0} if 'system updated' in finished else {})})
     status('update', state='error' if errors else 'done', error='; '.join(errors) or None,
            message='; '.join(done) or 'nothing to install')
     return 1 if errors else 0
