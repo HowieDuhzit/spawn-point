@@ -53,7 +53,7 @@ Each release:
 ```
 echo 1.0.1 > VERSION
 ./build-spawn-iso.sh --validate
-scripts/make-ota.py build --repo OWNER/REPO
+scripts/make-ota.py build --repo OWNER/REPO --key <(op document get "Spawn Point OTA signing key" --vault Private)
 gh release create v1.0.1 output/ota/* --repo OWNER/REPO --title "Spawn Point 1.0.1"
 ```
 
@@ -68,6 +68,7 @@ Files the previous release had and this one doesn't are removed. `ota/post-insta
 The CI workflow does the build-and-publish on a `v<VERSION>` tag, given the `SPAWN_OTA_KEY` secret.
 
 **Key handling:**
+- This project's key is kept only in 1Password (Private vault, Document "Spawn Point OTA signing key"); it is not on the build machine's disk.
 - Back up `ota.key` offline. Losing it means existing consoles can only be updated by reflashing.
 - Leaking it lets anyone push code that runs as root on every console. Never commit it, and never put it in the vault.
 - To rotate, ship the new `ota/minisign.pub` in a release signed by the old key.

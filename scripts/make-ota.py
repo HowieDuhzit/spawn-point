@@ -8,6 +8,8 @@
   scripts/make-ota.py channel OWNER/REPO
       Point consoles at that GitHub repository's latest release (ota/channel.conf).
   scripts/make-ota.py build [--key PATH]
+      (The key is kept in 1Password, not on disk:
+       --key <(op document get "Spawn Point OTA signing key" --vault Private))
       Bundle the overlay at the version in VERSION and sign the channel
       manifest. Writes output/ota/: spawn-point-<v>.tar.xz,
       spawn-point-ota.json and spawn-point-ota.json.minisig. Publish all three
@@ -61,7 +63,11 @@ def write_secret(path, key_id, seed, public):
 
 
 def read_secret(path):
-    lines = path.read_text().splitlines()
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        sys.exit(f'make-ota: no key at {path}. The release key lives in 1Password; sign with\n'
+                 '  scripts/make-ota.py build --key <(op document get "Spawn Point OTA signing key" --vault Private) ...')
     blob = base64.b64decode(lines[1])
     if len(blob) != 158 or blob[:2] != b'Ed' or blob[2:4] != b'\0\0':
         sys.exit(f'make-ota: {path} is not an unencrypted minisign secret key (make one with keygen, '
