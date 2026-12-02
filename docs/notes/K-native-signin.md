@@ -12,7 +12,7 @@ The console menu now calls the account what it is: **Spawn account**. Its primar
 
 ## Experience
 
-Settings → Spawn account → Sign in to Spawn opens the native sheet. Choose Google there. A centered browser pane opens over Spawn, with a native branded header and a visible Cancel button. Super+Backspace cancels, closes the pane and returns to Spawn. Super+Escape remains the system menu; plain Escape belongs to the app. The existing on-screen keyboard appears for the Google input field and works through the normal Wayland input method.
+Settings → Spawn account → Sign in to Spawn opens the native sheet. Choose Google there. A centered browser pane opens over Spawn, with a native branded header and a visible Cancel button. On a controller, a Select tap cancels (it works with the on-screen keyboard up, and the Guide menu also shows "cancel sign-in" while the pane is open); Super+Backspace does the same from a keyboard. Cancelling closes the pane and returns to Spawn. Super+Escape remains the system menu; plain Escape belongs to the app. The existing on-screen keyboard appears for the Google input field and works through the normal Wayland input method.
 
 The account page can resume an open sign-in window, cancel, open the official desktop-link connection check, retry, or deliberately forget browser sign-in. Sign out is confirmed twice, forgets this console's browser sign-in, and delegates Spawn logout to its native page. Clearing the sign-in browser is separate from factory reset and does not erase the native game/profile cache. No OS UI claims that receiving a callback means authentication succeeded; Spawn verifies the handoff and displays the real account.
 

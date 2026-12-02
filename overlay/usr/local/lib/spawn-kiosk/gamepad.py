@@ -10,7 +10,9 @@ everything else see as ordinary input. Modes, highest priority first:
   types through the virtual keyboard.
 - mouse mode (default): left stick points, right stick scrolls, RT faster,
   LT finer; A left click (hold to drag), X right click, B Escape, Y keyboard,
-  D-pad arrow keys, Start Enter, LB/RB Shift+Tab/Tab.
+  D-pad arrow keys, Start Enter, LB/RB Shift+Tab/Tab. A Select tap (not part
+  of Select + Start) tells the overlay "select", which cancels an open sign-in;
+  it works with the on-screen keyboard up too.
 - game mode with a key-map profile: the controller is grabbed and mapped to
   keys, mouse buttons and mouse look, for keyboard-only games.
 - game mode: the controller is left alone so games read it directly.
@@ -31,6 +33,7 @@ message:
                      "quick 1|0", "profile ID|auto|none", "profiles?",
                      "rumble 1|0", "automode 1|0"
   broker -> overlay: "state mouse=1|0|- speed=F rumble=0|1 automode=0|1", "osk ACTION", "toast TEXT",
+                     "select" (a Select tap in mouse or keyboard mode),
                      "quick toggle|close|up|down|left|right|accept|back",
                      "battery NAME\tPERCENT|-1\tCHARGING", "lowbattery NAME\tPERCENT",
                      "profile NAME|none\tauto|pinned", "profiles JSON",
@@ -554,6 +557,7 @@ class Pad:
         self.name = clean(getattr(dev, 'name', '') or 'controller')
         self.guide_down = None    # clock time Guide went down
         self.guide_fired = False  # the hold already fired
+        self.select_tap = False   # Select went down alone; a release then is a tap
         self.battery = None       # (percent, charging) last reported
         self.low_sent = False
         self.trig = {}            # profile: 'lt'/'rt' pressed through the analog axis
@@ -1102,6 +1106,10 @@ class Broker:
         if value == 0:
             pad.held.discard(code)
             mode = self.route()
+            if code == E.BTN_SELECT and pad.select_tap:
+                pad.select_tap = False
+                if mode in ('mouse', 'osk'):
+                    self.link.send('select')
             if mode == 'mouse':
                 self.mouse_release(code)
             elif mode == 'profile':
@@ -1110,7 +1118,9 @@ class Broker:
         if value != 1:
             return
         pad.held.add(code)
+        pad.select_tap = code == E.BTN_SELECT  # any other press makes it a chord
         if code in (E.BTN_START, E.BTN_SELECT) and {E.BTN_START, E.BTN_SELECT} <= pad.held:
+            pad.select_tap = False
             self.toggle_menu()
             return
         if (code in (E.BTN_THUMBL, E.BTN_THUMBR) and {E.BTN_THUMBL, E.BTN_THUMBR} <= pad.held

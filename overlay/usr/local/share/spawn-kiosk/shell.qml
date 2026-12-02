@@ -482,6 +482,7 @@ ShellRoot {
         const r = [];
         if (page === "main") {
             r.push({ key: "resume", label: "return to game", kind: "nav" });
+            if (accountState.browser_open) r.push({ key: "account-cancel", label: "cancel sign-in", kind: "nav", detail: "select button" });
             r.push({ key: "settings", label: "settings", kind: "nav" });
             r.push({ key: "reboot", label: "restart system", kind: "danger" });
             r.push({ key: "poweroff", label: "shut down system", kind: "danger" });
@@ -576,7 +577,7 @@ ShellRoot {
                 for (const b of batteryList) r.push({ kind: "info", label: b.name + "  " + batteryText(b) });
             }
             r.push({ kind: "section", label: "mouse mode" });
-            r.push({ kind: "info", label: "left stick points · right stick scrolls · RT faster · LT finer\nA click (hold to drag) · X right click · B escape · Y keyboard\nd-pad arrow keys · start enter · LB / RB shift-tab / tab" });
+            r.push({ kind: "info", label: "left stick points · right stick scrolls · RT faster · LT finer\nA click (hold to drag) · X right click · B escape · Y keyboard\nd-pad arrow keys · start enter · LB / RB shift-tab / tab · select cancels a sign-in" });
             r.push({ kind: "section", label: "keyboard" });
             r.push({ kind: "info", label: "d-pad / stick move · A type · B delete · X space · Y close · start enter · LB shift · RB symbols" });
             r.push({ kind: "section", label: "game mode" });
@@ -849,6 +850,10 @@ ShellRoot {
             if (rumbleField) rumble = rumbleField[1] === "1";
             if (autoField) autoMode = autoField[1] === "1";
         } else if (verb === "toast") showToast(arg);
+        else if (verb === "select") {
+            // Controller Select tap: cancels an open sign-in from anywhere.
+            if (root.accountState.browser_open === true) { accountAction("cancel"); showToast("sign-in cancelled"); }
+        }
         else if (verb === "osk") keyboardAction(arg);
         else if (verb === "quick") quickInput(arg);
         else if (verb === "battery" && fields.length >= 2) {
@@ -1370,7 +1375,7 @@ ShellRoot {
                 Text { text: "finish below. return straight to spawn."; color: "#b6b6b8"; font.family: reading.name; font.pixelSize: 14; Layout.fillWidth: true; elide: Text.ElideRight }
                 Rectangle {
                     implicitWidth: 230; implicitHeight: 38; radius: 5; color: "#131314"; border.color: "#1d96a0"
-                    Text { anchors.centerIn: parent; text: "cancel · super + backspace"; color: "#fafafa"; font.family: pixel.name; font.pixelSize: 12 }
+                    Text { anchors.centerIn: parent; text: "cancel · select button"; color: "#fafafa"; font.family: pixel.name; font.pixelSize: 12 }
                     MouseArea { anchors.fill: parent; onClicked: root.accountAction("cancel") }
                 }
             }

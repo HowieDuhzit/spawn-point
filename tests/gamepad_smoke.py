@@ -284,10 +284,30 @@ with tempfile.TemporaryDirectory() as tmp:
     press(E.BTN_EAST); release(E.BTN_EAST)
     assert menu['log'][-4:] == [('toggle',), ('input', 'down'), ('input', 'accept'), ('input', 'back')], menu['log']
     assert not broker.menu and not keys(mouse) and not keys(keyboard)
+    link.sent.clear()
     press(E.BTN_SELECT); press(E.BTN_START); release(E.BTN_SELECT); release(E.BTN_START)
     assert broker.menu and menu['log'][-1] == ('toggle',), 'Select + Start opens the menu'
+    assert 'select' not in link.sent, 'the menu chord is not a Select tap'
+    press(E.BTN_SELECT); release(E.BTN_SELECT)
+    assert 'select' not in link.sent, 'in the menu, Select is not a cancel'
     press(E.BTN_MODE); release(E.BTN_MODE)
     assert not broker.menu
+
+    # A Select tap (cancels an open sign-in) in mouse mode and with the keyboard up;
+    # Start pressed before Select, or another button during it, makes no tap.
+    press(E.BTN_SELECT); release(E.BTN_SELECT)
+    assert link.sent[-1] == 'select' and not keys(mouse) and not keys(keyboard), link.sent
+    broker.on_line('osk 1')
+    press(E.BTN_SELECT); release(E.BTN_SELECT)
+    assert link.sent.count('select') == 2, 'Select taps cancel with the keyboard up too'
+    broker.on_line('osk 0')
+    press(E.BTN_SELECT); press(E.BTN_SOUTH); release(E.BTN_SOUTH); release(E.BTN_SELECT)
+    assert link.sent.count('select') == 2, 'Select + another button is no tap'
+    press(E.BTN_START); press(E.BTN_SELECT); release(E.BTN_SELECT); release(E.BTN_START)
+    assert link.sent.count('select') == 2 and broker.menu, 'Start + Select is the menu, not a tap'
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert not broker.menu
+    keyboard.log.clear(); mouse.log.clear()
 
     # L3 + R3 hands the controller to the game: ungrabbed, nothing emitted.
     press(E.BTN_THUMBL); press(E.BTN_THUMBR); release(E.BTN_THUMBL); release(E.BTN_THUMBR)

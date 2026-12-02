@@ -115,3 +115,7 @@ The VM harness showed that Spawn's preload script listens for `gamepadconnected`
 - a matched game profile still switches by window title.
 
 The owner can turn automatic switching on under Settings → Controller. It only becomes useful if Spawn stops holding pads open outside games.
+
+## Select cancels sign-in (2026-12-02)
+
+A Select tap is a press and release of Select with no other button in between, so it isn't part of the Select + Start menu chord. In mouse mode, or with the on-screen keyboard up, the broker then sends `select` to the overlay. If the sign-in pane is open, the overlay cancels it and shows "sign-in cancelled"; otherwise it ignores the tap. Rule for this project: every console action needs a controller path, and keyboard shortcuts are only extras.

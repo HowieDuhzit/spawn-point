@@ -55,6 +55,8 @@ if seam == 'display' and args[:1] == ['list']:
     print((here / 'display-list.json').read_text())
 elif seam == 'power' and args[:1] == ['get']:
     print((here / 'power-get.json').read_text())
+elif seam == 'account' and (here / 'account-status.json').exists():
+    print((here / 'account-status.json').read_text())
 ''')
 (fixture / 'display-list.json').write_text(json.dumps({'monitors': [{
     'name': 'HDMI-A-1', 'description': 'Fixture TV 55',
@@ -499,6 +501,22 @@ try:
     assert call('kbOpen') in ('false', '0')
     call('close')
 
+    # Sign-in pane open: the controller's Select tap cancels it, and the menu offers it too.
+    (fixture / 'account-status.json').write_text(json.dumps({'phase': 'browser', 'browser_open': True}))
+    (runtime / 'spawn-point' / 'account.json').write_text(json.dumps({'phase': 'browser', 'browser_open': True}))
+    call('open'); wait(lambda: 'cancel sign-in' in call('rowDump'), 'cancel sign-in on the main menu')
+    shot('main-signin-open')
+    call('close')
+    broker_say('select')
+    wait(lambda: ['cancel'] in seam_calls('account'), 'Select tap cancels the sign-in')
+    assert call('toast') == 'sign-in cancelled', call('toast')
+    (fixture / 'account-status.json').write_text(json.dumps({'phase': 'idle', 'browser_open': False}))
+    (runtime / 'spawn-point' / 'account.json').write_text(json.dumps({'phase': 'idle', 'browser_open': False}))
+    call('open'); wait(lambda: 'cancel sign-in' not in call('rowDump'), 'pane closed: no cancel row'); call('close')
+    cancels = seam_calls('account').count(['cancel'])
+    broker_say('select'); time.sleep(.5)
+    assert seam_calls('account').count(['cancel']) == cancels, 'Select with no sign-in open does nothing'
+
     # Nothing reached a seam except what the test drove.
     assert {c[0] for c in seam_calls('display')} <= {'list', 'apply', 'revert'}
     assert {c[0] for c in seam_calls('power')} <= {'get', 'set'}
@@ -511,7 +529,7 @@ try:
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
           'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), diagnostics/status files, '
           'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
-          'low-battery toast, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
+          'low-battery toast, controller Select cancels sign-in, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:
     process.terminate()
     try: process.wait(timeout=5)
