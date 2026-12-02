@@ -235,6 +235,8 @@ try:
             time.sleep(.1)
     else:
         raise AssertionError('QML IPC did not start; inspect logs/menu-smoke.log')
+    # The broker's first state line brings a one-time tip for the mode combo.
+    wait(lambda: 'L3 + R3' in call('toast'), 'pointer/game combo tip')
     assert is_true(call('toggle')), 'toggle must report the menu as open'
     assert is_true(call('isOpen'))
     time.sleep(.8)
@@ -300,6 +302,20 @@ try:
     assert is_true(call('openPage', 'updates')) and call('page') == 'updates'
     wait(lambda: '0.9.2' in call('rowDump') and 'install updates' in call('rowDump'), 'update.json read')
     assert 'spawn point  1.0.0  →  1.1.0' in call('rowDump'), call('rowDump')
+    assert call('toast') == 'updates ready · press guide to install', call('toast')
+    # The Guide menu's first screen offers the install and the pointer/game toggle.
+    call('close'); call('open')
+    wait(lambda: 'install updates' in call('rowDump'), 'install row on the main menu')
+    main = call('rowDump')
+    assert 'spawn · spawn point · system' in main and 'controller as pointer' in main and 'L3 + R3' in main, main
+    assert main.index('settings') < main.index('controller as pointer'), 'settings keeps its place'
+    shot('main-updates-ready')
+    goto('mouse-mode'); call('input', 'accept')
+    wait(lambda: 'mouse 0' in received, 'controller toggle from the main menu')
+    broker_say('state mouse=1 speed=1.50 rumble=1 automode=1')
+    call('close')
+    assert is_true(call('openPage', 'updates')) and call('page') == 'updates'
+    wait(lambda: 'install updates' in call('rowDump'), 'back on the updates page')
     assert call('selectedKey') == 'update-check'
     call('input', 'accept')
     wait(lambda: seam_calls('unit') == [['spawn-update-check.service']], 'update check unit')
@@ -313,12 +329,16 @@ try:
     (status_dir / 'update.json').write_text(json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
                                                         'point': {'current': '1.1.0'}, 'system': {'pending': 0, 'rebootRequired': True}}))
     wait(lambda: 'restart to finish' in call('rowDump') and 'install updates' not in call('rowDump'), 'reboot-required row')
+    assert call('toast') == 'updates installed · press guide to restart', call('toast')
     goto('update-restart'); call('input', 'accept')
     assert call('pendingKey') == 'update-restart'
     shot('updates-restart-armed')
     call('input', 'back')
     assert call('page') == 'updates' and call('pendingKey') == '', 'back disarms the restart'
     assert is_true(call('input', 'back')) and call('page') == 'settings'
+    call('close'); call('open')
+    wait(lambda: 'restart to finish updating' in call('rowDump'), 'restart row on the main menu')
+    call('close')
     assert is_true(call('openPage', 'system')) and call('page') == 'system'
     goto('diagnostics'); call('input', 'accept')
     wait(lambda: len(seam_calls('unit')) == 3, 'diagnostics unit')
@@ -454,8 +474,8 @@ try:
     for name in pages + ['settings', 'password', 'keyboard', 'display-confirm', 'system-reset-armed', 'reset', 'reset-confirm',
                          'reset-confirm-armed', 'controller-full', 'controller-games', 'quick-panel', 'toast-lowbattery']:
         assert (shots / f'{name}.png').stat().st_size > 1000, name
-    # Back at main with settings selected; one more down reaches restart.
-    call('input', 'down')
+    # Back at main: restart (selected by key; the controller row sits after settings).
+    goto('reboot')
     call('input', 'accept')
     assert not record.exists(), 'first click must only arm confirmation'
     call('input', 'back')
@@ -527,7 +547,7 @@ try:
     assert is_true(call('open')) and call('close') in ('false', '0')
     broker.close(); ime.close()
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
-          'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), diagnostics/status files, '
+          'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/game toggle + L3+R3 tip, diagnostics/status files, '
           'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
           'low-battery toast, controller Select cancels sign-in, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:

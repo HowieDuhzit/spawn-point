@@ -34,6 +34,7 @@ ShellRoot {
     // Controller state, reported by the gamepad broker over the socket below.
     // mouseMode: "1" mouse, "0" game, "-" no virtual mouse (no /dev/uinput).
     property string mouseMode: "-"
+    property bool modeTipShown: false
     property real pointerSpeed: 1.0
     property bool keyboardOpen: false
     property string toastText: ""
@@ -414,8 +415,19 @@ ShellRoot {
         return (!!spawn.available && spawn.available !== spawn.current) || (!!point.available && point.available !== point.current)
             || Number(system.pending || 0) > 0;
     }
+    // One line for the main menu: what is waiting.
+    function updateHeadline(): string {
+        const u = updateStatus || {}, spawn = u.spawn || {}, point = u.point || {}, system = u.system || {};
+        const parts = [];
+        if (spawn.available && spawn.available !== spawn.current) parts.push("spawn");
+        if (point.available && point.available !== point.current) parts.push("spawn point");
+        if (Number(system.pending || 0) > 0) parts.push("system");
+        return parts.join(" · ");
+    }
     readonly property bool updateNeedsRestart: !!updateStatus && !!(updateStatus.system || {}).rebootRequired && !busyState(updateStatus)
-    onUpdateAvailableChanged: if (updateAvailable) showToast("updates are ready · settings › updates")
+    // Over Spawn, without opening anything: the console found or finished updates.
+    onUpdateAvailableChanged: if (updateAvailable) showToast("updates ready · press guide to install")
+    onUpdateNeedsRestartChanged: if (updateNeedsRestart) showToast("updates installed · press guide to restart")
     function updateSummary(): string {
         const u = updateStatus;
         if (!u) return "not checked yet.";
@@ -483,7 +495,11 @@ ShellRoot {
         if (page === "main") {
             r.push({ key: "resume", label: "return to game", kind: "nav" });
             if (accountState.browser_open) r.push({ key: "account-cancel", label: "cancel sign-in", kind: "nav", detail: "select button" });
+            if (updateNeedsRestart) r.push({ key: "update-restart", label: "restart to finish updating", kind: "danger" });
+            else if (updateAvailable) r.push({ key: "update-apply", label: "install updates", kind: "nav", detail: updateHeadline() });
             r.push({ key: "settings", label: "settings", kind: "nav" });
+            if (broker.connected && mouseMode !== "-")
+                r.push({ key: "mouse-mode", label: "controller as pointer", kind: "toggle", value: mouseMode === "1", detail: "L3 + R3" });
             r.push({ key: "reboot", label: "restart system", kind: "danger" });
             r.push({ key: "poweroff", label: "shut down system", kind: "danger" });
         } else if (page === "settings") {
@@ -845,7 +861,15 @@ ShellRoot {
         if (verb === "state") {
             const mouse = /mouse=(\S+)/.exec(arg), speed = /speed=(\S+)/.exec(arg);
             const rumbleField = /rumble=([01])/.exec(arg), autoField = /automode=([01])/.exec(arg);
-            if (mouse) mouseMode = mouse[1];
+            if (mouse) {
+                // Once per session, the first time the broker reports a mode:
+                // say how to switch, since the combo is otherwise invisible.
+                if (mouseMode === "-" && mouse[1] !== "-" && !modeTipShown) {
+                    modeTipShown = true;
+                    showToast("tip: click both sticks (L3 + R3) to switch pointer ↔ game controls");
+                }
+                mouseMode = mouse[1];
+            }
             if (speed) pointerSpeed = parseFloat(speed[1]);
             if (rumbleField) rumble = rumbleField[1] === "1";
             if (autoField) autoMode = autoField[1] === "1";

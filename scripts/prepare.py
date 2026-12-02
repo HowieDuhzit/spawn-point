@@ -309,6 +309,14 @@ patch(configurator, '      unencrypted)\n        affirmative="$(t install.yesUne
       '      unencrypted)\n        ' + encrypt_hint + '\n        affirmative="$(t install.yesUnencrypted)"\n')
 patch(configurator, '    else\n      affirmative="$(t install.yesUnencrypted)"\n',
       '    else\n      ' + encrypt_hint + '\n      affirmative="$(t install.yesUnencrypted)"\n')
+# Easy install: loaded after the configurator's own functions and before its
+# main flow, it redefines the keyboard, account and install-mode screens so the
+# install is language -> Wi-Fi -> drive -> one confirm (easy-setup.sh).
+patch(configurator, 'defer_provisioning=false\ninstall_target="full_disk"\n',
+      'SPAWN_EASY_SETUP="${SPAWN_EASY_SETUP:-/usr/share/spawn-point/easy-setup.sh}"\n'
+      '[[ -r $SPAWN_EASY_SETUP ]] || SPAWN_EASY_SETUP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/spawn-point/easy-setup.sh"\n'
+      'source "$SPAWN_EASY_SETUP"\n\n'
+      'defer_provisioning=false\ninstall_target="full_disk"\n')
 dashboard = live / 'usr/local/bin/omarchy-install-dashboard'
 patch(dashboard, 'LOGO_PATH="${OMARCHY_PATH:-/usr/share/omarchy}/logo.txt"',
       'LOGO_PATH="${SPAWN_POINT_LOGO:-/usr/share/spawn-point/logo.txt}"')

@@ -14,6 +14,6 @@
   "progress.tip.spawnNav": "In the menu: D-pad or left stick to move, A to select, B to go back",
   "progress.tip.spawnPower": "Restart and Shut Down live in the Spawn Point menu, behind a confirm",
   "progress.tip.spawnWifi": "Spawn Point rejoins the Wi-Fi you picked here on every boot",
-  "progress.tip.spawnAdmin": "Your admin account stays for maintenance; Spawn runs as a locked-down user",
+  "progress.tip.spawnAdmin": "No account to set up: Spawn runs as its own locked-down user",
   "progress.tip.spawnBoot": "After the reboot the PC signs in by itself and opens Spawn"
 }
