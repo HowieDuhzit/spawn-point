@@ -13,6 +13,7 @@ class Fake:
  def now(self):return 1000
  def browser_running(self,profile):return self.browser
  def exe_of(self,pid):return '/opt/spawn/spawn-desktop-bin'
+ def spawn_main_running(self):return False
  def forward(self,args,timeout):self.calls.append(args);return True
  def run(self,args,timeout):
   self.calls.append(args)

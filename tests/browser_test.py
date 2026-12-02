@@ -101,6 +101,7 @@ class Fake:
         return (0, "0\n") if argv[:3] == [L.SYSTEMCTL, "--user", "show"] else (0, "")
     def forward(self, argv, timeout): log("forward", argv); return True
     def exe_of(self, pid): return None
+    def spawn_main_running(self): return False
     def prepare_profile(self, profile): pass
     def execve(self, path, argv, env): log("execve", argv, env); raise SystemExit(0)
     def runtime_dir(self): return cfg["runtime"]
