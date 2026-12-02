@@ -35,6 +35,7 @@ trap 'rm -f -- "$env_file"' EXIT
 chmod 600 "$env_file"
 field() { op read "$ITEM/$1"; }
 account=$(field account_id); bucket=$(field bucket); public=$(field public_url)
+[[ $public == https://* ]] || public="https://${public#http://}"
 {
   echo "RCLONE_CONFIG_R2_TYPE=s3"
   echo "RCLONE_CONFIG_R2_PROVIDER=Cloudflare"
