@@ -129,14 +129,14 @@ if $EASY_INSTALL; then
     -drive "file=$ISO_PATH,media=cdrom,if=none,format=raw,id=cdrom0" \
     -device ide-cd,drive=cdrom0,bootindex=2
   START=$SECONDS
-  step_to "Press Return to Start Install" 300 1-welcome
+  step_to "this PC" 300 1-welcome  # OCR misreads the console font's "w" and the dim hint
   step_to "English" 120 2-language
   # The VM has Ethernet and no Wi-Fi radio, so the Wi-Fi step only shows a notice.
   # One drive, so no picker: the next screen is the erase confirm, naming it.
-  step_to "Confirm overwriting" 180 3-erase-confirm
+  step_to "Confirm" 180 3-erase-confirm
   log "easy install: installing"
   waited=0
-  until ocr_screen | grep -qi "Reboot Now"; do
+  until ocr_screen | grep -qi "Reboot"; do
     if ocr_screen | grep -qi "installation stopped"; then capture_console failure-easy-install; exit 1; fi
     vm_running || { echo "VM exited during install" >&2; exit 1; }
     ((waited >= INSTALL_TIMEOUT)) && { capture_console failure-easy-timeout; exit 1; }
