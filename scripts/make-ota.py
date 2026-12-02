@@ -68,6 +68,8 @@ def read_secret(path):
     except FileNotFoundError:
         sys.exit(f'make-ota: no key at {path}. The release key lives in 1Password; sign with\n'
                  '  scripts/make-ota.py build --key <(op document get "Spawn Point OTA signing key" --vault Private) ...')
+    if len(lines) < 2:
+        sys.exit(f'make-ota: {path} is empty or not a key (was the 1Password prompt approved?)')
     blob = base64.b64decode(lines[1])
     if len(blob) != 158 or blob[:2] != b'Ed' or blob[2:4] != b'\0\0':
         sys.exit(f'make-ota: {path} is not an unencrypted minisign secret key (make one with keygen, '
