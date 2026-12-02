@@ -9,6 +9,15 @@ extra_flags=(--enable-wayland-ime --wayland-text-input-version=3)
 # Only the owner-started, expiring root marker can enable temporary loopback CDP.
 diagnostic_flags=()
 mapfile -t diagnostic_flags < <(/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-health flags)
+# A Spawn main process (not a --type= child) of this user, wherever it runs.
+spawn_main() { pgrep -u "$(id -u)" -f '^/opt/spawn/spawn-desktop(-bin)? --ozone-platform=wayland' >/dev/null; }
+if [[ ${1:-} == --stop ]]; then
+  # spawn-app.service ExecStopPost: Spawn's app.relaunch() puts the new copy in
+  # its own scope (app-spawn\x2ddesktop-<pid>.scope), which stopping the unit
+  # would otherwise leave running, holding the single-instance lock.
+  systemctl --user stop 'app-spawn\x2ddesktop-*.scope' 2>/dev/null || true
+  exit 0
+fi
 args=()
 if [[ ${1:-} == --forward ]]; then
   # A second instance: Spawn's single-instance lock passes argv to the running
@@ -42,4 +51,19 @@ export SPAWN_POINT_FROM_APP=1
 export LD_LIBRARY_PATH="/opt/spawn/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Bypass AppRun: its fallback silently adds --no-sandbox when unshare fails.
 # Extracted chrome-sandbox is installed root:root 4755 for that case instead.
-exec ./spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}"
+if [[ ${1:-} == --forward ]]; then
+  exec ./spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}"
+fi
+# A Spawn that relaunched itself out of an earlier run of this unit still holds
+# the lock: adopt it rather than start a copy that can only exit.
+if ! spawn_main; then
+  ./spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}" && status=0 || status=$?
+else
+  status=0
+fi
+# Spawn can relaunch itself (onto software rendering after a failed GPU probe,
+# for one), and the new copy runs outside this unit. Stay up while it does, so
+# the unit, its restart policy, spawn-update's restart and the boot-health check
+# keep tracking the console.
+while spawn_main; do sleep 2; done
+exit "$status"

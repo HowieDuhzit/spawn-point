@@ -47,8 +47,9 @@ L.SYSTEM = None  # a scenario that forgets to install the fake crashes
 class Fake:
     real = False
 
-    def __init__(self, tmp, mainpid="0", exe=None, forward_ok=True, run=None):
+    def __init__(self, tmp, mainpid="0", exe=None, forward_ok=True, run=None, spawn_main=False):
         self.tmp, self.mainpid, self.exe, self.forward_ok = tmp, mainpid, exe, forward_ok
+        self.spawn_main = spawn_main
         self.calls, self.t, self._run = [], 1_000_000.0, run
 
     def run(self, argv, timeout):
@@ -66,6 +67,9 @@ class Fake:
     def exe_of(self, pid):
         self.calls.append(("exe_of", pid))
         return self.exe
+
+    def spawn_main_running(self):
+        return self.spawn_main
 
     def prepare_profile(self, profile): pass
     def execve(self, path, argv, env):
@@ -171,6 +175,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert stat.S_IMODE(os.stat(os.path.dirname(pending)).st_mode) == 0o700
     assert L.take_pending() == "spawn://play/abc" and not os.path.exists(pending)
     assert L.take_pending() is None, "consumed once"
+
+    # Spawn relaunched itself into its own scope; spawn-launch waits on it
+    # (MainPID is bash), and that copy holds the lock: warm, forwarded to it.
+    f = install(Fake(tmp, mainpid="4242", exe="/usr/bin/bash", spawn_main=True))
+    assert L.open_link("spawn://play/abc") == "warm"
+    assert ("forward", [L.SPAWN_LAUNCH, "--forward", "spawn://play/abc"]) in f.calls
+    assert not any(c[0] == "run" and "start" in c[1] for c in f.calls)
+    try: os.unlink(os.path.join(tmp, "spawn-point/pending-url"))
+    except FileNotFoundError: pass
 
     # Not running at all (MainPID 0): cold.
     f = install(Fake(tmp, mainpid="0"))
@@ -295,6 +308,7 @@ class Fake:
         return (0, cfg.get("mainpid", "0") + "\n") if argv[:3] == [L.SYSTEMCTL, "--user", "show"] else (0, "")
     def forward(self, argv, timeout): log("forward", argv); return True
     def exe_of(self, pid): return cfg.get("exe")
+    def spawn_main_running(self): return cfg.get("spawn_main", False)
     def prepare_profile(self, profile): pass
     def execve(self, path, argv, env): log("execve", argv, sorted(env)); raise SystemExit(0)
     def runtime_dir(self): return cfg["runtime"]
@@ -333,7 +347,7 @@ def stub(path, body):
 
 def run_tool(dst, stubs, cfgp, *args):
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "SPAWN_TEST_FAKE": cfgp, "HOME": os.path.dirname(dst)}
-    for cmd in ("nm-online", "pkill", "pgrep"):
+    for cmd in ("nm-online", "pkill", "pgrep", "systemctl", "sleep"):
         if os.path.exists(os.path.join(stubs, cmd)):
             assert shutil.which(cmd, path=env["PATH"]) == os.path.join(stubs, cmd), cmd
     return subprocess.run(["bash", dst, *args], env=env, capture_output=True, text=True, timeout=60)
@@ -371,6 +385,36 @@ with tempfile.TemporaryDirectory() as tmp:
     assert p.returncode == 0 and not os.path.exists(os.path.join(tmp, "nm.log"))
     assert pathlib.Path(tmp, "argv").read_text().split()[-1] == "spawn://x/y"
     assert run_tool(dst, stubs, cfgp, "--forward", "https://evil.com/").returncode == 2
+    # pgrep answers from a script: one exit code per call (0 = a Spawn main
+    # process is running), then "none".
+    stub(os.path.join(stubs, "pgrep"), f'echo "$@" >> {tmp}/pgrep.log; set -- $(cat {tmp}/pg); '
+         f'[ $# -gt 0 ] || exit 1; rc=$1; shift; echo "$@" > {tmp}/pg; exit $rc')
+    stub(os.path.join(stubs, "sleep"), 'exit 0')
+    stub(os.path.join(app, "spawn-desktop"), f'echo ran >> {tmp}/ran; exit 7')
+    ran = pathlib.Path(tmp, "ran")
+    def launch_with(seq, *args):
+        pathlib.Path(tmp, "pg").write_text(seq)
+        ran.unlink(missing_ok=True)
+        return run_tool(dst, stubs, cfgp, *args)
+    # Spawn starts, relaunches itself out of the unit and exits; the launcher
+    # stays up while the relaunched copy runs, then reports Spawn's status.
+    p = launch_with("1 0 0 1")
+    assert p.returncode == 7 and ran.read_text() == "ran\n" and pathlib.Path(tmp, "pg").read_text().split() == [], p
+    pg = pathlib.Path(tmp, "pgrep.log").read_text().splitlines()
+    assert all(f"^{app}/spawn-desktop(-bin)? --ozone-platform=wayland" in line and "-u" in line for line in pg), pg
+    # A relaunched copy still holds the lock at start: adopt it, never a rival.
+    p = launch_with("0 0 1")
+    assert p.returncode == 0 and not ran.exists(), "started a rival to the running Spawn"
+    # Nothing running: Spawn starts and exits; its status is the unit's.
+    p = launch_with("1 1")
+    assert p.returncode == 7 and ran.read_text() == "ran\n"
+    # Forward mode never checks for or waits on the running copy.
+    p = launch_with("0 0 0", "--forward", "spawn://x/y")
+    assert p.returncode == 7 and pathlib.Path(tmp, "pg").read_text().split() == ["0", "0", "0"]
+    # --stop (ExecStopPost) stops the relaunch scopes of the user manager only.
+    stub(os.path.join(stubs, "systemctl"), f'echo "$@" > {tmp}/sc.log')
+    assert run_tool(dst, stubs, cfgp, "--stop").returncode == 0
+    assert pathlib.Path(tmp, "sc.log").read_text().split() == ["--user", "stop", "app-spawn\\x2ddesktop-*.scope"]
 
 with tempfile.TemporaryDirectory() as tmp:
     dst, app, stubs, cfg, cfgp = stage(tmp, "spawn-open-link", {"mainpid": "0"})
@@ -404,7 +448,8 @@ with tempfile.TemporaryDirectory() as tmp:
 # Static: the shipped launchers keep their contract shape.
 launch = (BIN / "spawn-launch").read_text()
 assert "nm-online -q -t 30" in launch
-assert 'exec ./spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}"' in launch
+assert './spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}"' in launch
+assert "ExecStopPost=/usr/local/bin/spawn-launch --stop" in (ROOT / "overlay/etc/systemd/user/spawn-app.service").read_text()
 assert all(f in launch for f in IME) and "Extra Chromium/Electron flags go here" in launch
 assert "/usr/bin/python3 -I" in (BIN / "spawn-open-link").read_text()
 for tool in ("spawn-open-link", "spawn-browser", "spawn-launch"):

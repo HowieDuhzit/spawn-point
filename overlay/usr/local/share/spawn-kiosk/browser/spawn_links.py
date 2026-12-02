@@ -288,6 +288,19 @@ class System:
         except OSError:
             return None
 
+    def spawn_main_running(self):
+        # A Spawn browser (main) process of this user, inside spawn-app.service
+        # or not: Spawn's app.relaunch() lands in its own transient scope.
+        for name in os.listdir('/proc'):
+            if not name.isdigit(): continue
+            try:
+                if os.stat('/proc/' + name).st_uid != os.getuid(): continue
+                if os.readlink('/proc/' + name + '/exe') not in SPAWN_EXES: continue
+                with open('/proc/' + name + '/cmdline', 'rb') as f:
+                    if not any(a.startswith(b'--type=') for a in f.read().split(b'\0')): return True
+            except OSError: pass
+        return False
+
     def execve(self, path, argv, env):
         os.execve(path, argv, env)
 
@@ -368,14 +381,15 @@ def _loop_guard(deep):
 
 # ------------------------------------------------------------- app handoff
 def app_running():
-    """True when spawn-app.service's main process is the Electron app itself
-    (past spawn-launch's waits, so it holds the single-instance lock)."""
+    """True when a Spawn main process holds the single-instance lock: the
+    unit's main process, or (after Spawn relaunched itself into its own
+    scope, with spawn-launch waiting on it) a Spawn browser process of ours."""
     rc, out = SYSTEM.run([SYSTEMCTL, "--user", "show", "--property=MainPID", "--value", APP_UNIT], 10)
     try:
         pid = int(out.strip()) if rc == 0 else 0
     except ValueError:
         pid = 0
-    return pid > 0 and SYSTEM.exe_of(pid) in SPAWN_EXES
+    return (pid > 0 and SYSTEM.exe_of(pid) in SPAWN_EXES) or SYSTEM.spawn_main_running()
 
 
 def write_pending(deep):

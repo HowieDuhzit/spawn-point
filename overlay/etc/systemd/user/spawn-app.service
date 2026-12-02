@@ -6,3 +6,5 @@ ExecStart=/usr/local/bin/spawn-launch
 Restart=always
 RestartSec=3
 KillMode=control-group
+# Also stop a copy Spawn relaunched into its own scope (spawn-launch --stop).
+ExecStopPost=/usr/local/bin/spawn-launch --stop
