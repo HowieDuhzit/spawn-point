@@ -68,6 +68,10 @@ def run(script, disks='/dev/nvme0n1\n', answers='0', geo=None, env=None):
 
 subprocess.run(['bash', '-n', str(EASY)], check=True)
 
+# The language screen's Ctrl+C "another owner" hint is gone; other text is untouched.
+out, _ = run('printf "[%s][%s]" "$(t keyboard.anotherOwner)" "$(t overwrite.prompt /dev/sda)"')
+assert out == '[][Confirm overwriting /dev/sda]', out
+
 # Keyboard follows the language; no screen, no gum.
 out, calls = run('keyboard_form; echo "$keyboard|$keyboard_input_method"',
                  env={'OMARCHY_FORM_KEYBOARD_DEFAULT': 'German'})

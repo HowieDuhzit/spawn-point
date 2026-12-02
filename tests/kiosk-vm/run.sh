@@ -13,6 +13,8 @@
 #                                      blank disk with no cidata and drive the installer's own
 #                                      screens by OCR, pressing only Return (a controller's A);
 #                                      then check the installed console boots into the kiosk
+#   ./tests/kiosk-vm/run.sh --media    record install and usage videos plus screenshots for
+#                                      socials (1920x1080) into output/media (media.sh)
 #
 # KIOSK_VM_OUT=<dir>: write results there instead of output/vm-test.
 # KIOSK_VM_EXTRA_OVERLAY=<dir>: also copy that tree (laid out like / , e.g. a working-copy
@@ -39,7 +41,7 @@ OUT=$(realpath -m -- "$OUT")
 [[ $OUT == "$PROJECT_ROOT"/* ]] || { echo "KIOSK_VM_OUT must be inside $PROJECT_ROOT" >&2; exit 2; }
 ISO_PATH="${KIOSK_VM_ISO:-$PROJECT_ROOT/output/spawn-point.iso}"
 SUITE_TIMEOUT="${KIOSK_VM_SUITE_TIMEOUT:-1500}"
-REINSTALL=false INSTALL_ONLY=false INJECT=true SHELL_MODE=false EASY_INSTALL=false
+REINSTALL=false INSTALL_ONLY=false INJECT=true SHELL_MODE=false EASY_INSTALL=false MEDIA=false
 for arg in "$@"; do
   case $arg in
     --reinstall) REINSTALL=true ;;
@@ -47,6 +49,7 @@ for arg in "$@"; do
     --no-inject) INJECT=false ;;
     --shell) SHELL_MODE=true ;;
     --easy-install) EASY_INSTALL=true ;;
+    --media) MEDIA=true ;;
     -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -111,6 +114,15 @@ assert_vm_definition() {
 }
 assert_vm_definition
 
+# --------------------------------------------------------------- social media
+if $MEDIA; then
+  [[ -f $BASE_DISK && $(cat "$WORK/base.iso.sha256" 2>/dev/null) == "$(sha256sum "$ISO_PATH" | cut -d' ' -f1)" ]] ||
+    { echo "--media needs the cached install of this ISO; run ./build-spawn-iso.sh --vm-test first" >&2; exit 2; }
+  # shellcheck source=/dev/null
+  source "$HERE/media.sh"
+  media_main
+fi
+
 # ------------------------------------------------------- easy install (interactive)
 if $EASY_INSTALL; then
   easy="$RUN_DIR/easy"
@@ -157,6 +169,7 @@ if $EASY_INSTALL; then
   capture_console easy-5-first-boot-menu
   [[ " ${keys[*]} " == " ret ret ret ret " ]] || { echo "easy install needed more than Return: ${keys[*]}" >&2; exit 1; }
   log "PASS: easy install with Return only (4 presses): welcome, language, erase confirm, reboot; first boot reaches the kiosk menu"
+  stop_vm; rm -f "$easy/disk.qcow2"  # the installed throwaway disk is several GB
   finish
   exit 0
 fi

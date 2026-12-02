@@ -16,6 +16,15 @@
 # - layout: the whole drive, unencrypted. A console has to boot without a
 #   passphrase prompt, and the encryption toggle needed Ctrl+C.
 
+# Upstream's language screen offers "Press Ctrl+C to prepare this machine for
+# another owner": not something a Spawn Point owner needs, and not reachable
+# from a controller. Drop the line; everything else translates as before.
+eval "$(declare -f t | sed '1s/^t /spawn_upstream_t /')"
+t() {
+  [[ ${1:-} == keyboard.anotherOwner ]] && return 0
+  spawn_upstream_t "$@"
+}
+
 keyboard_form() {
   local wanted=${OMARCHY_FORM_KEYBOARD_DEFAULT:-English (US)} selection
   selection=$(printf '%s\n' "$OMARCHY_KEYBOARD_LAYOUTS" | awk -F'|' -v c="$wanted" '$1 == c { print; exit }')

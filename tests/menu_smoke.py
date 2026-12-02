@@ -208,6 +208,12 @@ def seam_calls(kind=None):
     if not calls_log.exists(): return []
     calls = [json.loads(l) for l in calls_log.read_text().splitlines() if l.strip()]
     return [c[1:] for c in calls if kind is None or c[0] == kind]
+def write_status(name, text):
+    """Like spawn-update's write_json: a temp file renamed over the old one
+    (a new inode), never an in-place edit."""
+    tmp = status_dir / f'.tmp-{name}'
+    tmp.write_text(text)
+    os.replace(tmp, status_dir / name)
 def wait(cond, what, timeout=4.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -296,9 +302,15 @@ try:
     shot('power')
 
     # Updates and system: status files drive the rows; units start only through the seam.
-    (status_dir / 'update.json').write_text(json.dumps({'state': 'idle', 'spawn': {'current': '0.9.1', 'available': '0.9.2'},
+    # A background check while nobody has the menu open: the status file is
+    # replaced (new inode) and the notice must still appear over the game.
+    call('close')
+    write_status('update.json', json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
+    time.sleep(2)
+    write_status('update.json', json.dumps({'state': 'idle', 'spawn': {'current': '0.9.1', 'available': '0.9.2'},
                                                         'point': {'current': '1.0.0', 'available': '1.1.0'}, 'system': {'pending': 12}}))
-    (status_dir / 'diagnostics.json').write_text(json.dumps({'state': 'done', 'path': '/run/media/spawn/USB/spawn-diagnostics-20261028.tar.zst', 'usb': True}))
+    wait(lambda: call('toast') == 'updates ready · press guide to install', 'update notice with the menu closed', timeout=10)
+    write_status('diagnostics.json', json.dumps({'state': 'done', 'path': '/run/media/spawn/USB/spawn-diagnostics-20261028.tar.zst', 'usb': True}))
     assert is_true(call('openPage', 'updates')) and call('page') == 'updates'
     wait(lambda: '0.9.2' in call('rowDump') and 'install updates' in call('rowDump'), 'update.json read')
     assert 'spawn point  1.0.0  →  1.1.0' in call('rowDump'), call('rowDump')
@@ -329,7 +341,7 @@ try:
     wait(lambda: len(seam_calls('unit')) == 2, 'update apply unit')
     shot('updates')
     # Finished, needs a restart: the row arms like any power action; back disarms it.
-    (status_dir / 'update.json').write_text(json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
+    write_status('update.json', json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
                                                         'point': {'current': '1.1.0'}, 'system': {'pending': 0, 'rebootRequired': True}}))
     wait(lambda: 'restart to finish' in call('rowDump') and 'install updates' not in call('rowDump'), 'reboot-required row')
     assert call('toast') == 'updates installed · press guide to restart', call('toast')
@@ -347,7 +359,7 @@ try:
     wait(lambda: len(seam_calls('unit')) == 3, 'diagnostics unit')
     assert 'saved to the usb stick' in call('rowDump')
     shot('system')
-    (status_dir / 'update.json').write_text(json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
+    write_status('update.json', json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
     assert is_true(call('openPage', 'updates'))
     wait(lambda: 'checking…' in call('rowDump') and 'install updates' not in call('rowDump'), 'update.json reload')
     assert is_true(call('openPage', 'system'))

@@ -483,6 +483,11 @@ ShellRoot {
         onTriggered: root.reloadStatus()
     }
     FileView { id: updateFile; path: root.statusDir + "/update.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    // The updater writes update.json by atomic replace, and the file does not
+    // exist until its first check; a file watch alone missed the background
+    // check on a real console. Re-reading it is cheap, and an unchanged file
+    // changes nothing (no repeated notices).
+    Timer { interval: 5000; repeat: true; running: true; onTriggered: updateFile.reload() }
     FileView { id: diagnosticsFile; path: root.statusDir + "/diagnostics.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
     FileView { id: resetFile; path: root.statusDir + "/factory-reset.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
     property bool resetKeepWifi: true

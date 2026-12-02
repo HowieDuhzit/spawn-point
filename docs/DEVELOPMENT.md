@@ -135,3 +135,22 @@ Before deployment on each GPU/controller model, verify on the destination:
 No full-acceleration claim is valid until those checks pass on the destination hardware.
 
 Payload installation uses buffered writes, fsync, and source/destination SHA-256 verification. A mismatch stops installation. Earlier failed VM installs were powered off abruptly by the test harness; a recovered disk had zero-filled executable pages. The exact cause (copy offload versus unflushed writes at power loss) was not established. The final pipeline verifies all deployed payload bytes. Owner verification (root is required to read polkit policy): run `sudo python3 scripts/verify-target.py /path/to/mounted/target` from this project, or copy that script to the console and run it there. The installed manifest is `/usr/local/share/spawn-kiosk/payload-sha256.json`.
+
+## Screenshots and videos for socials
+
+`./tests/kiosk-vm/run.sh --media` records two things from the test VM. It needs the cached install of the current ISO, from `./build-spawn-iso.sh --vm-test`.
+
+1. **Install:** a fresh install from a blank disk, pressing only Return.
+2. **Console tour:** run on the installed console. It boots into Spawn, glides the pointer, and runs a real update check. Then it opens the console menu, Settings, Controller and Updates, driving the menu through the overlay's IPC exactly as the controller broker does.
+
+**Output, in `output/media/`:**
+- `install-{landscape,vertical}.mp4` and `usage-{landscape,vertical}.mp4`, captioned. Landscape is 1920×1080. Vertical is 1080×1920, with the banner on top, and zoomed onto the menu and the installer text.
+- Stills in `screenshots/`.
+
+**How it's built:**
+- `media-recorder.py` grabs timestamped PNG frames over a private QMP socket.
+- `media-input.py` sends smooth pointer moves.
+- `find-notice.py` locates the update notice in the footage.
+- `make-media.py` cuts and captions the footage. Waits are cut, and slow VM beats are fitted to a target length.
+
+Re-edit a recording without re-recording: `python3 tests/kiosk-vm/make-media.py tests/kiosk-vm/work/runs/<run> output/media`.
