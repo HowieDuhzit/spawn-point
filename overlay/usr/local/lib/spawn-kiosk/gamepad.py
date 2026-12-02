@@ -4,8 +4,10 @@ Spawn's interface has no controller support, so by default the controller is
 a mouse and keyboard: virtual uinput devices that Spawn, the sign-in pane and
 everything else see as ordinary input. Modes, highest priority first:
 
-- quick panel open (hold Guide 0.5 s): navigation goes to the quick panel.
-- menu open (tap Guide, or Select + Start): it drives the console menu.
+- quick panel open (hold Guide 0.5 s in mouse mode; tap Guide in game mode):
+  navigation goes to the quick panel.
+- menu open (tap Guide in mouse mode, hold it in game mode, or Select +
+  Start): it drives the console menu.
 - on-screen keyboard open (Y in mouse mode): it drives the keyboard, which
   types through the virtual keyboard.
 - mouse mode (default): left stick points, right stick scrolls, RT faster,
@@ -1008,7 +1010,7 @@ class Broker:
         for pad in self.pads.values():
             if pad.guide_down is not None and not pad.guide_fired and now - pad.guide_down >= HOLD:
                 pad.guide_fired = True
-                self.quick_toggle()
+                self.guide_hold()
         if now >= self.next_watch:
             self.next_watch = now + WATCH_EVERY
             self.watch_pads(now)
@@ -1073,21 +1075,39 @@ class Broker:
         self.release_held()
         self.link.send('quick toggle')
 
+    def guide_tap(self):
+        """Pointer mode: the full menu. Game mode: the quick panel, the thing a
+        player reaches for mid-game; holding Guide then opens the full menu."""
+        if self.quick:
+            self.link.send('quick close')
+        elif self.menu or self.mouse_mode:
+            self.toggle_menu()
+        else:
+            self.quick_toggle()
+
+    def guide_hold(self):
+        """The other one of the two: pointer mode, the quick panel; game mode,
+        the full menu."""
+        if self.mouse_mode or self.menu:
+            self.quick_toggle()
+        else:
+            if self.quick:
+                self.link.send('quick close')
+            self.toggle_menu()
+
     def guide_event(self, pad, value):
-        """A tap (released within HOLD) opens the menu; a hold opens the quick
-        panel. The hold fires from timers() at HOLD, not at the release."""
+        """A tap (released within HOLD) and a hold do different things (see
+        guide_tap / guide_hold). The hold fires from timers() at HOLD, not at
+        the release."""
         if value == 1:
             pad.guide_down, pad.guide_fired = self.clock(), False
             self.release_held()
         elif value == 0 and pad.guide_down is not None:
             if not pad.guide_fired:
                 if self.clock() - pad.guide_down < HOLD:
-                    if self.quick:
-                        self.link.send('quick close')
-                    else:
-                        self.toggle_menu()
+                    self.guide_tap()
                 else:
-                    self.quick_toggle()
+                    self.guide_hold()
             pad.guide_down, pad.guide_fired = None, False
 
     def activity(self):

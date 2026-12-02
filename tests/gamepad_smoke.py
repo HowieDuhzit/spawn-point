@@ -354,6 +354,29 @@ with tempfile.TemporaryDirectory() as tmp:
     # A release past 0.5 s that beat the timer still counts as a hold.
     press(E.BTN_MODE); clock.t += 0.7; release(E.BTN_MODE)
     assert link.sent.count('quick toggle') == 2 and not broker.menu
+    # Game mode swaps them: a tap opens the quick panel, a hold the full menu.
+    broker.on_line('mouse 0')
+    link.sent.clear()
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert link.sent == ['quick toggle'] and not broker.menu, link.sent
+    broker.on_line('quick 1')
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert link.sent[-1] == 'quick close' and not broker.menu, 'a tap closes the open panel'
+    broker.on_line('quick 0')
+    toggles = sum(1 for m in menu['log'] if m == ('toggle',))
+    press(E.BTN_MODE); clock.t += 0.3; broker.timers(clock.t); clock.t += 0.25; broker.timers(clock.t)
+    assert broker.menu and sum(1 for m in menu['log'] if m == ('toggle',)) == toggles + 1, 'a hold opens the menu'
+    release(E.BTN_MODE)
+    assert broker.menu, 'the release after a hold adds nothing'
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert not broker.menu, 'a tap closes the menu'
+    broker.on_line('quick 1'); link.sent.clear()
+    press(E.BTN_MODE); clock.t += 0.6; release(E.BTN_MODE)
+    assert link.sent[0] == 'quick close' and broker.menu, 'holding with the panel open swaps it for the menu'
+    broker.on_line('quick 0')
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert not broker.menu
+    broker.on_line('mouse 1')
     # While the overlay reports the panel open, navigation is routed there and it is grabbed.
     broker.on_line('quick 1')
     broker.on_line('mouse 0'); broker.sync_grabs()
@@ -571,8 +594,11 @@ with tempfile.TemporaryDirectory() as tmp:
     pb.key_event(ppad, E.BTN_MODE, 1)
     assert pkeys() == [(E.KEY_D, 0)], pkeys()
     pb.key_event(ppad, E.BTN_MODE, 0)
-    assert pb.menu
+    assert plink.sent[-1] == 'quick toggle' and not pb.menu, 'game mode: a Guide tap is the quick panel'
+    pb.on_line('quick 0')
     pb.abs_event(ppad, E.ABS_X, 0)
+    pb.key_event(ppad, E.BTN_MODE, 1); pb.clock.t += 0.6; pb.key_event(ppad, E.BTN_MODE, 0)
+    assert pb.menu, 'game mode: holding Guide opens the full menu'
     pb.toggle_menu()
     assert not pb.menu
     pkeyboard.log.clear()
@@ -666,7 +692,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 print('PASS: controller broker: mouse mode (point, RT boost, deadzone, scroll, click/drag, keys), '
       'on-screen keyboard routing and typing, menu priority, no stuck buttons, L3+R3 game mode, persisted settings; '
-      'Guide tap/hold timing and quick-panel routing, rumble (FF_RUMBLE, rate limit, setting), '
+      'Guide tap/hold timing (game mode: tap quick panel, hold menu) and quick-panel routing, rumble (FF_RUMBLE, rate limit, setting), '
       'idle activity (rate-limited), battery parsing and low-battery notice (fake sysfs), auto mouse/game switching with debounce '
       'and manual pin (fake /proc), profiles (load, override, pin, mapping, mouse look) chosen from '
       'fake Hyprland socket2 events')

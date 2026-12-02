@@ -314,7 +314,10 @@ try:
     wait(lambda: 'mouse 0' in received, 'controller toggle from the main menu')
     broker_say('state mouse=1 speed=1.50 rumble=1 automode=1')
     call('close')
-    assert is_true(call('openPage', 'updates')) and call('page') == 'updates'
+    # The quick panel (a Guide tap in game mode) shows them too and opens Updates.
+    broker_say('quick toggle'); wait(lambda: is_true(call('isQuickOpen')), 'quick panel for updates')
+    goto('q-updates', quick=True); broker_say('quick accept')
+    wait(lambda: call('page') == 'updates' and not is_true(call('isQuickOpen')), 'quick panel opens Updates')
     wait(lambda: 'install updates' in call('rowDump'), 'back on the updates page')
     assert call('selectedKey') == 'update-check'
     call('input', 'accept')
@@ -431,7 +434,7 @@ try:
     broker_say('quick toggle'); wait(lambda: is_true(call('isQuickOpen')), 'reopen')
     goto('q-wifi', quick=True); broker_say('quick accept')
     wait(lambda: call('page') == 'wifi' and call('isQuickOpen') in ('false', '0'), 'wi-fi from the quick panel')
-    assert received.count('quick 1') == 3 and received.count('quick 0') >= 3
+    assert received.count('quick 1') == 4 and received.count('quick 0') >= 4  # one is the updates check above
 
     # Toasts: low battery from the broker, notify over IPC.
     call('close')

@@ -119,3 +119,7 @@ The owner can turn automatic switching on under Settings → Controller. It only
 ## Select cancels sign-in (2026-12-02)
 
 A Select tap is a press and release of Select with no other button in between, so it isn't part of the Select + Start menu chord. In mouse mode, or with the on-screen keyboard up, the broker then sends `select` to the overlay. If the sign-in pane is open, the overlay cancels it and shows "sign-in cancelled"; otherwise it ignores the tap. Rule for this project: every console action needs a controller path, and keyboard shortcuts are only extras.
+
+## Guide in game mode (2026-12-02)
+
+In game mode (normal controller, after L3 + R3 or a pinned profile), a Guide **tap** opens the quick panel and a **hold** opens the full menu. Pointer mode keeps tap for the menu and hold for the panel. With either open, a tap closes it; holding with the panel open swaps it for the menu. When updates are waiting, the quick panel shows them and opens Settings → Updates, so "press guide" in the update notices works in both modes.

@@ -597,7 +597,7 @@ ShellRoot {
             r.push({ kind: "section", label: "keyboard" });
             r.push({ kind: "info", label: "d-pad / stick move · A type · B delete · X space · Y close · start enter · LB shift · RB symbols" });
             r.push({ kind: "section", label: "game mode" });
-            r.push({ kind: "info", label: "the controller goes straight to the game. with switch automatically on, game mode starts when a game reads the controller and ends when it stops. guide or select + start still opens this menu. hold guide for quick settings." });
+            r.push({ kind: "info", label: "the controller goes straight to the game. with switch automatically on, game mode starts when a game reads the controller and ends when it stops. tap guide for quick settings; hold guide, or select + start, for this menu." });
         } else if (page === "controller-games") {
             r.push({ kind: "info", label: "now  " + profileName(activeProfile) + (profileMode === "auto" ? ", chosen by game" : ", pinned") });
             r.push({ key: "profile-auto", label: "choose by game", kind: "choice", value: profileMode === "auto", detail: "uses the window title" });
@@ -810,6 +810,8 @@ ShellRoot {
         const r = [];
         if (sink && sink.audio) r.push({ key: "q-volume", label: "volume", kind: "slider", value: sink.audio.muted ? 0 : sink.audio.volume });
         else r.push({ kind: "info", label: "volume  no audio output" });
+        if (updateNeedsRestart) r.push({ key: "q-updates", label: "restart to finish updating", kind: "nav" });
+        else if (updateAvailable) r.push({ key: "q-updates", label: "updates ready", kind: "nav", detail: updateHeadline() });
         r.push({ key: "q-wifi", label: "wi-fi", kind: "nav", detail: wifiStatus() });
         if (!batteryList.length) r.push({ kind: "info", label: "controller battery  not reported" });
         for (const b of batteryList) r.push({ kind: "info", label: b.name + "  " + batteryText(b) });
@@ -844,6 +846,7 @@ ShellRoot {
     function quickActivate(row): void {
         if (!selectable(row)) return;
         if (row.key === "q-wifi") openPage("wifi");
+        else if (row.key === "q-updates") openPage("updates");
         else if (row.key === "q-menu") { setQuick(false); if (!opened) toggle(); }
         else if (row.key === "q-volume") adjust(row, 1);
         else activate(row);

@@ -9,6 +9,10 @@
 #                                      inert) and keep it up for SSH debugging until interrupted
 #   ./tests/kiosk-vm/run.sh --no-inject  test the agent already in the ISO (a future ISO
 #                                      built with overlay/usr/local/lib/spawn-kiosk/test-agent)
+#   ./tests/kiosk-vm/run.sh --easy-install  install the way a person does: boot the ISO on a
+#                                      blank disk with no cidata and drive the installer's own
+#                                      screens by OCR, pressing only Return (a controller's A);
+#                                      then check the installed console boots into the kiosk
 #
 # KIOSK_VM_OUT=<dir>: write results there instead of output/vm-test.
 # KIOSK_VM_EXTRA_OVERLAY=<dir>: also copy that tree (laid out like / , e.g. a working-copy
@@ -35,13 +39,14 @@ OUT=$(realpath -m -- "$OUT")
 [[ $OUT == "$PROJECT_ROOT"/* ]] || { echo "KIOSK_VM_OUT must be inside $PROJECT_ROOT" >&2; exit 2; }
 ISO_PATH="${KIOSK_VM_ISO:-$PROJECT_ROOT/output/spawn-point.iso}"
 SUITE_TIMEOUT="${KIOSK_VM_SUITE_TIMEOUT:-1500}"
-REINSTALL=false INSTALL_ONLY=false INJECT=true SHELL_MODE=false
+REINSTALL=false INSTALL_ONLY=false INJECT=true SHELL_MODE=false EASY_INSTALL=false
 for arg in "$@"; do
   case $arg in
     --reinstall) REINSTALL=true ;;
     --install-only) INSTALL_ONLY=true ;;
     --no-inject) INJECT=false ;;
     --shell) SHELL_MODE=true ;;
+    --easy-install) EASY_INSTALL=true ;;
     -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -105,6 +110,56 @@ assert_vm_definition() {
   grep -qF -- 'hostfwd=tcp:127.0.0.1:' <<<"$body" || { echo 'Refusing to start: SSH forward is not loopback-only' >&2; exit 1; }
 }
 assert_vm_definition
+
+# ------------------------------------------------------- easy install (interactive)
+if $EASY_INSTALL; then
+  easy="$RUN_DIR/easy"
+  mkdir -p "$easy"
+  qemu-img create -f qcow2 "$easy/disk.qcow2" 40G >/dev/null
+  cp "$OVMF_VARS_TEMPLATE" "$easy/OVMF_VARS.4m.fd"
+  ACTIVE_OVMF="$easy/OVMF_VARS.4m.fd"
+  keys=()
+  step_to() {  # wait for a screen, keep a picture of it, press Return
+    wait_for_screen "$1" "$2" || exit 1
+    capture_console "easy-$3"
+    press ret; keys+=("ret")
+    log "easy install: '$1' -> Return"
+  }
+  start_vm "$easy/disk.qcow2" "$RUN_DIR/easy-serial.log" "${VNC_ARGS[@]}" \
+    -drive "file=$ISO_PATH,media=cdrom,if=none,format=raw,id=cdrom0" \
+    -device ide-cd,drive=cdrom0,bootindex=2
+  START=$SECONDS
+  step_to "Press Return to Start Install" 300 1-welcome
+  step_to "English" 120 2-language
+  # The VM has Ethernet and no Wi-Fi radio, so the Wi-Fi step only shows a notice.
+  # One drive, so no picker: the next screen is the erase confirm, naming it.
+  step_to "Confirm overwriting" 180 3-erase-confirm
+  log "easy install: installing"
+  waited=0
+  until ocr_screen | grep -qi "Reboot Now"; do
+    if ocr_screen | grep -qi "installation stopped"; then capture_console failure-easy-install; exit 1; fi
+    vm_running || { echo "VM exited during install" >&2; exit 1; }
+    ((waited >= INSTALL_TIMEOUT)) && { capture_console failure-easy-timeout; exit 1; }
+    sleep 10; ((waited += 10))
+  done
+  capture_console easy-4-finished
+  press ret; keys+=("ret")
+  log "easy install: installed in $((SECONDS - START))s with keys: ${keys[*]}"
+  # First boot of the installed console: autologin into the kiosk; the console
+  # menu opens over it (Super+Escape stands in for the Guide button here).
+  sleep 45
+  menu=false
+  for _ in $(seq 1 20); do
+    press meta_l-esc
+    if wait_for_screen "console menu" 15 2>/dev/null; then menu=true; break; fi
+  done
+  $menu || { capture_console failure-easy-no-menu; echo "the installed console never showed its menu" >&2; exit 1; }
+  capture_console easy-5-first-boot-menu
+  [[ " ${keys[*]} " == " ret ret ret ret " ]] || { echo "easy install needed more than Return: ${keys[*]}" >&2; exit 1; }
+  log "PASS: easy install with Return only (4 presses): welcome, language, erase confirm, reboot; first boot reaches the kiosk menu"
+  finish
+  exit 0
+fi
 
 iso_sha=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
 agent_files=(usr/local/lib/spawn-kiosk/test-agent etc/systemd/system/spawn-test-agent.service)
