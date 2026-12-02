@@ -1,0 +1,1349 @@
+#!/usr/bin/python3 -IB
+"""Spawn Point lifecycle: Spawn updates, system updates, boot health, factory reset.
+
+Root helper behind the spawn-update-*.service and spawn-factory-reset*.service
+units. The kiosk user cannot run it directly; polkit lets it start the units.
+
+Subcommands
+  check            fetch Spawn's release feed (or the owner's pinned manifest) and
+                   stage a verified release in /opt/spawn.new; fetch the signed
+                   Spawn Point channel and stage a verified bundle; count pending
+                   system updates
+  apply            swap a staged Spawn into /opt/spawn (keeping /opt/spawn.prev);
+                   install a staged Spawn Point bundle and run pacman -Syu, both
+                   under one snapper pre-snapshot and boot-health check
+  auto             check, then apply (the weekly timer)
+  rollback-spawn   owner tool: put /opt/spawn.prev back
+  health           boot-health check after a system update; rolls back once
+  factory-reset M  M is keep-wifi or full; stage the factory root and reboot
+  finish           first-boot completion of a root swap (factory or rollback)
+  seam-check       print where every external tool resolves (tests)
+
+Rollback model (see docs/notes/D1-lifecycle.md): Omarchy boots Limine UKIs
+with rootflags=subvol=@, so the root that boots is whatever subvolume is named
+@ at the btrfs top level. `snapper rollback` only moves the default subvolume
+and would change nothing. Like omarchy-system-factory-reset and
+limine-snapper-sync's RESTORE_METHOD=replace, a restore clones the source into
+@spawn-next, rebuilds the boot files from inside it (limine-update), verifies
+the Limine hashes, then renames @ aside and @spawn-next to @.
+
+Every external command goes through run(), the single seam. As root the seam
+uses fixed absolute paths and refuses any test environment. As any other user
+it refuses to run unless a test seam (stub directory + fake root) is given.
+"""
+import base64
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+
+sys.dont_write_bytecode = True
+
+# ── the seam ────────────────────────────────────────────────────────────────
+
+TOOLS = {
+    'btrfs': '/usr/bin/btrfs', 'snapper': '/usr/bin/snapper', 'pacman': '/usr/bin/pacman',
+    'checkupdates': '/usr/bin/checkupdates', 'systemctl': '/usr/bin/systemctl',
+    'loginctl': '/usr/bin/loginctl', 'mount': '/usr/bin/mount', 'umount': '/usr/bin/umount',
+    'findmnt': '/usr/bin/findmnt', 'chroot': '/usr/bin/chroot', 'curl': '/usr/bin/curl',
+    'setpriv': '/usr/bin/setpriv', 'sync': '/usr/bin/sync', 'minisign': '/usr/bin/minisign',
+    'bash': '/usr/bin/bash',
+}
+SEAM_ENV, ROOT_ENV = 'SPAWN_LIFECYCLE_SEAM', 'SPAWN_LIFECYCLE_ROOT'
+STUB_MARK = '.spawn-lifecycle-stubs'
+
+
+class Refused(Exception):
+    """A precondition failed; nothing was changed."""
+
+
+class Seam:
+    def __init__(self):
+        seam, fake = os.environ.get(SEAM_ENV), os.environ.get(ROOT_ENV)
+        if os.geteuid() == 0:
+            if seam or fake:
+                sys.exit('spawn-update: refusing a test seam while running as root')
+            self.test, self.bindir = False, None
+            self.root, self.top, self.esp = '/', '/run/spawn-point-lifecycle/top', '/run/spawn-point-lifecycle/esp'
+            self.private = '/run/spawn-point-lifecycle'
+        else:
+            # Fail closed: without a complete stub seam a non-root caller gets nothing.
+            if not (seam and fake and os.path.isfile(os.path.join(seam, STUB_MARK))
+                    and all(os.access(os.path.join(seam, t), os.X_OK) for t in TOOLS)):
+                sys.exit('spawn-update: must run as root (through its systemd unit)')
+            self.test, self.bindir = True, os.path.realpath(seam)
+            fake = os.path.realpath(fake)
+            self.root, self.top, self.esp = os.path.join(fake, 'sys'), os.path.join(fake, 'top'), os.path.join(fake, 'esp')
+            self.private = os.path.join(fake, 'private')
+
+    def tool(self, name):
+        if name not in TOOLS:
+            raise RuntimeError(f'unknown tool {name}')
+        return os.path.join(self.bindir, name) if self.test else TOOLS[name]
+
+    def path(self, absolute):
+        """A path on the running system (inside the fake root under test)."""
+        assert absolute.startswith('/')
+        return absolute if not self.test else os.path.join(self.root, absolute.lstrip('/'))
+
+
+SEAM = None
+
+
+def run(name, *args, check=True, capture=True, cwd=None, timeout=None, stdin=None):
+    argv = [SEAM.tool(name), *map(str, args)]
+    env = {'PATH': SEAM.bindir} if SEAM.test else {'PATH': '/usr/bin:/usr/sbin', 'LANG': 'C.UTF-8'}
+    if SEAM.test:
+        env.update({k: v for k, v in os.environ.items() if k.startswith('STUB_')})
+        env[ROOT_ENV] = os.environ[ROOT_ENV]
+    result = subprocess.run(argv, cwd=cwd, env=env, text=True, timeout=timeout, stdin=stdin,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or '').strip().splitlines()
+        raise RuntimeError(f'{name} {" ".join(map(str, args[:3]))} failed ({result.returncode})'
+                           + (f': {detail[-1]}' if detail else ''))
+    return result
+
+
+def P(absolute):
+    return SEAM.path(absolute)
+
+
+# ── small utilities ─────────────────────────────────────────────────────────
+
+STATUS_DIR = '/run/spawn-point'
+STATE_DIR = '/var/lib/spawn-point'
+UPDATE_DIR = '/var/lib/spawn-point/update'
+CONF = '/etc/spawn-point/update.conf'
+HEALTH_MARKER = UPDATE_DIR + '/health-pending.json'
+HOLD = UPDATE_DIR + '/system-hold.json'
+SWAP_MARKER = STATE_DIR + '/root-swap-pending.json'
+FACTORY_HOME = STATE_DIR + '/factory-home/spawn'
+NEXT, OLD_PREFIX = '@spawn-next', '@spawn-old-'
+WIFI_DIR = '/etc/NetworkManager/system-connections'
+# Spawn's sign-in survives a keep-wifi reset. Electron keeps it in userData,
+# ~/.config/<package name> ("@spawn/desktop"); the others are fallbacks.
+KEEP_LOGIN = ('.config/@spawn', '.config/Spawn', '.config/spawn-desktop', '.local/share/keyrings')
+# Spawn Point's own files (overlay) update from a minisign-signed channel. The
+# build bakes the channel URL and public key here; release.json records what is
+# installed. A bundle may only write below these prefixes.
+POINT_DIR = '/usr/local/share/spawn-kiosk/ota'
+POINT_RELEASE, POINT_KEY, POINT_CHANNEL = POINT_DIR + '/release.json', POINT_DIR + '/minisign.pub', POINT_DIR + '/channel.conf'
+POINT_PREFIXES = ('etc/systemd/', 'etc/polkit-1/rules.d/', 'etc/udev/rules.d/', 'etc/modules-load.d/',
+                  'etc/pacman.d/hooks/', 'etc/limine-entry-tool.d/', 'usr/lib/tmpfiles.d/', 'usr/local/')
+SPAWN_FEED = 'https://spawnfile.io/desktop/releases/latest-linux.yml'
+DEFAULTS = {'SPAWN_MANIFEST_URL': '', 'SPAWN_FEED_URL': SPAWN_FEED, 'POINT_FEED_URL': '',
+            'POINT_UPDATES': 'yes', 'SYSTEM_UPDATES': 'yes', 'AUTO_APPLY_SPAWN': 'yes',
+            'HEALTH_TIMEOUT_MINUTES': '10', 'HEALTH_STABLE_SECONDS': '30', 'HEALTH_POLL_SECONDS': '5',
+            'SPAWN_START_SECONDS': '90'}
+
+
+def now():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def log(message):
+    print(f'spawn-update: {message}', flush=True)
+
+
+def write_json(path, data, mode=0o644):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, indent=2, sort_keys=True)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    dirfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as stream:
+            return json.load(stream)
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def status(name, **fields):
+    """Merge fields into /run/spawn-point/<name>.json, readable by the overlay."""
+    os.makedirs(P(STATUS_DIR), mode=0o755, exist_ok=True)
+    path = P(f'{STATUS_DIR}/{name}.json')
+    data = read_json(path, {}) or {}
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(data.get(key), dict):
+            data[key].update(value)
+        else:
+            data[key] = value
+    data['updated_at'] = now()
+    write_json(path, data)
+    return data
+
+
+def config():
+    """The baked channel (POINT_FEED_URL), then the owner's update.conf on top."""
+    values = dict(DEFAULTS)
+    for path in (POINT_CHANNEL, CONF):
+        try:
+            with open(P(path)) as stream:
+                for line in stream:
+                    line = line.strip()
+                    match = re.fullmatch(r'([A-Z_]+)\s*=\s*(.*)', line)
+                    if not match or line.startswith('#'):
+                        continue
+                    key, value = match.groups()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                        value = value[1:-1]
+                    if key in DEFAULTS and (path == CONF or key == 'POINT_FEED_URL'):
+                        values[key] = value
+        except FileNotFoundError:
+            pass
+    return values
+
+
+def number(values, key):
+    try:
+        value = float(values[key])
+    except ValueError:
+        value = float(DEFAULTS[key])
+    return max(value, 0.0)
+
+
+class Lock:
+    """One lifecycle operation at a time: reset, update and rollback exclude each other."""
+
+    def __init__(self, wait=False):
+        os.makedirs(SEAM.private, mode=0o700, exist_ok=True)
+        self.fd = os.open(os.path.join(SEAM.private, 'lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.wait = wait
+
+    def __enter__(self):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(self.fd)
+            raise Refused('another update or reset is already running')
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def boot_id():
+    with open(P('/proc/sys/kernel/random/boot_id')) as stream:
+        return stream.read().strip()
+
+
+def sha256(path, algorithm='sha256'):
+    digest = hashlib.new(algorithm)
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def version_tuple(text):
+    if not isinstance(text, str) or not re.fullmatch(r'\d{1,6}\.\d{1,6}\.\d{1,6}', text):
+        return None
+    return tuple(int(part) for part in text.split('.'))
+
+
+def rename_exchange(a, b):
+    """Atomically swap two paths (renameat2 RENAME_EXCHANGE)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f'renameat2 exchange {a} <-> {b}: {os.strerror(err)}')
+
+
+def rmtree(path):
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+    elif os.path.exists(path):
+        shutil.rmtree(path)
+
+
+# ── Spawn release handling ──────────────────────────────────────────────────
+
+def asar_package(asar):
+    """Read package.json from an app.asar by parsing its header. Never executes it."""
+    with open(asar, 'rb') as stream:
+        head = stream.read(16)
+        if len(head) != 16:
+            raise ValueError('short asar header')
+        _, header_size, _, json_len = struct.unpack('<4I', head)
+        if json_len > 64 << 20:
+            raise ValueError('implausible asar header')
+        header = json.loads(stream.read(json_len))
+        entry = header['files']['package.json']
+        if entry.get('unpacked'):
+            raise ValueError('package.json is unpacked')
+        stream.seek(8 + header_size + int(entry['offset']))
+        return json.loads(stream.read(int(entry['size'])))
+
+
+def installed_spawn_version(tree='/opt/spawn'):
+    try:
+        return asar_package(P(tree + '/resources/app.asar')).get('version')
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def check_tree(tree, expected_version):
+    """The same structural checks prepare.py applies to the vendored payload."""
+    for item in ('spawn-desktop', 'chrome-sandbox', 'resources/app.asar', 'spawn-desktop.desktop'):
+        path = os.path.join(tree, item)
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise RuntimeError(f'unrecognized Spawn release: {item} missing or a symlink')
+    with open(os.path.join(tree, 'spawn-desktop.desktop')) as stream:
+        classes = stream.read().splitlines()
+        if not any('StartupWMClass=' + value in classes for value in ('Spawn', 'spawn-desktop')):
+            raise RuntimeError('Spawn WM_CLASS changed; the kiosk window rule would not match')
+    with open(os.path.join(tree, 'spawn-desktop'), 'rb') as stream:
+        launcher = stream.read(2048)
+    if launcher.startswith(b'#!'):
+        native = os.path.join(tree, 'spawn-desktop-bin')
+        if os.path.islink(native) or not os.path.isfile(native):
+            raise RuntimeError('native spawn-desktop-bin missing or symlinked')
+        with open(native, 'rb') as stream:
+            if stream.read(4) != b'\x7fELF':
+                raise RuntimeError('spawn-desktop-bin is not an ELF')
+    # electron-updater switches to its deb/rpm/pacman updaters (which run a
+    # privileged package install) when this file exists. Never ship one.
+    if os.path.lexists(os.path.join(tree, 'resources/package-type')):
+        raise RuntimeError('release carries resources/package-type (system-package self-updater)')
+    found = asar_package(os.path.join(tree, 'resources/app.asar')).get('version')
+    if found != expected_version:
+        raise RuntimeError(f'release reports version {found}, manifest says {expected_version}')
+
+
+def fix_ownership(tree):
+    """root:root throughout; chrome-sandbox setuid root like configure-target.sh."""
+    for item in ('chrome-sandbox', 'spawn-desktop', 'AppRun'):
+        if os.path.islink(os.path.join(tree, item)):
+            raise RuntimeError(f'release {item} is a symlink')
+    for directory, dirs, files in os.walk(tree):
+        for name in [directory, *[os.path.join(directory, f) for f in dirs + files]]:
+            if not SEAM.test:
+                os.lchown(name, 0, 0)
+            if not os.path.islink(name):
+                mode = os.lstat(name).st_mode & 0o7777
+                os.chmod(name, mode & ~0o7022)  # no group/other write, no stray setuid
+    os.chmod(os.path.join(tree, 'chrome-sandbox'), 0o4755)
+    for exe in ('spawn-desktop', 'spawn-desktop-bin', 'AppRun'):
+        if os.path.isfile(os.path.join(tree, exe)) and not os.path.islink(os.path.join(tree, exe)):
+            os.chmod(os.path.join(tree, exe), 0o755)
+
+
+def fetch(url, out, max_bytes):
+    if not url.startswith('https://'):
+        raise RuntimeError('only https:// update sources are accepted')
+    run('curl', '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https',
+        '--tlsv1.2', '--retry', '3', '--max-filesize', max_bytes, '--output', out, url, timeout=3600)
+
+
+def read_manifest(url):
+    staging = P(UPDATE_DIR + '/staging')
+    os.makedirs(staging, mode=0o700, exist_ok=True)
+    target = os.path.join(staging, 'manifest.json')
+    fetch(url, target, 65536)
+    manifest = read_json(target)
+    if not isinstance(manifest, dict):
+        raise RuntimeError('update manifest is not a JSON object')
+    if not str(manifest.get('url', '')).startswith('https://'):
+        raise RuntimeError('manifest url must be https://')
+    if not re.fullmatch(r'[0-9a-f]{64}', str(manifest.get('sha256', ''))):
+        raise RuntimeError('manifest sha256 must be 64 lowercase hex digits')
+    if version_tuple(manifest.get('version')) is None:
+        raise RuntimeError('manifest version must be MAJOR.MINOR.PATCH')
+    return {k: manifest[k] for k in ('url', 'version', 'sha256')}
+
+
+def read_feed(url):
+    """Spawn's own electron-builder feed (latest-linux.yml), parsed as text.
+
+    Takes the AppImage entry: its file name (resolved against the feed, same
+    host, https only) and its base64 SHA-512, the digest Spawn's updater uses.
+    """
+    staging = P(UPDATE_DIR + '/staging')
+    os.makedirs(staging, mode=0o700, exist_ok=True)
+    target = os.path.join(staging, 'latest-linux.yml')
+    fetch(url, target, 65536)
+    with open(target, errors='replace') as stream:
+        text = stream.read()
+    version = re.search(r'^version:\s*[\'"]?([^\s\'"]+)', text, re.M)
+    if not version or version_tuple(version.group(1)) is None:
+        raise RuntimeError('Spawn feed has no MAJOR.MINOR.PATCH version')
+    entries, entry = [], None
+    for line in text.splitlines():
+        item = re.match(r'^\s*-\s+url:\s*[\'"]?([^\s\'"]+)', line)
+        if item:
+            entry = {'url': item.group(1)}
+            entries.append(entry)
+            continue
+        field = re.match(r'^\s+(sha512|size):\s*[\'"]?([^\s\'"]+)', line)
+        if entry is not None and field:
+            entry[field.group(1)] = field.group(2)
+        elif not line.startswith(' '):
+            entry = None
+    images = [e for e in entries if e['url'].endswith('.AppImage') and 'sha512' in e]
+    if len(images) != 1:
+        raise RuntimeError(f'Spawn feed lists {len(images)} AppImages, expected one')
+    image = images[0]
+    app = urllib.parse.urljoin(url, image['url'])
+    if not app.startswith('https://') or urllib.parse.urlsplit(app).netloc != urllib.parse.urlsplit(url).netloc:
+        raise RuntimeError('Spawn feed points outside its own https host')
+    try:
+        digest = base64.b64decode(image['sha512'], validate=True)
+    except ValueError:
+        digest = b''
+    if len(digest) != 64:
+        raise RuntimeError('Spawn feed sha512 is not a SHA-512')
+    return {'url': app, 'version': version.group(1), 'sha512': digest.hex()}
+
+
+def extract_appimage(appimage, version):
+    """Extract like prepare.py (--appimage-extract), but never as root.
+
+    The verified AppImage runs as nobody inside an unguessable directory under a
+    root-owned 0711 parent, then the tree is made root-owned and moved to
+    /opt/spawn.new (same filesystem, so a rename).
+    """
+    parent = P(UPDATE_DIR + '/extract')
+    os.makedirs(parent, exist_ok=True)
+    os.chmod(parent, 0o711)
+    for stale in os.listdir(parent):
+        rmtree(os.path.join(parent, stale))
+    work = tempfile.mkdtemp(dir=parent, prefix='x-')
+    image = os.path.join(work, 'Spawn.AppImage')
+    shutil.copyfile(appimage, image)
+    if sha256(image) != sha256(appimage):
+        raise RuntimeError('AppImage copy changed')
+    os.chmod(image, 0o555)
+    if not SEAM.test:
+        os.chown(work, 65534, 65534)
+    os.chmod(work, 0o700)
+    run('setpriv', '--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs', '--',
+        image, '--appimage-extract', cwd=work, timeout=1800)
+    if not SEAM.test:
+        os.chown(work, 0, 0)
+    os.chmod(work, 0o700)
+    tree = os.path.join(work, 'squashfs-root')
+    if not os.path.isdir(tree) or os.path.islink(tree):
+        raise RuntimeError('AppImage extraction produced no squashfs-root')
+    check_tree(tree, version)
+    fix_ownership(tree)
+    new = P('/opt/spawn.new')
+    rmtree(new)
+    os.rename(tree, new)
+    rmtree(work)
+    return new
+
+
+def stage_spawn(manifest):
+    staging = P(UPDATE_DIR + '/staging')
+    staged = read_json(P(UPDATE_DIR + '/staged.json'))
+    if staged == manifest and os.path.isdir(P('/opt/spawn.new')):
+        return
+    part = os.path.join(staging, 'Spawn.AppImage.part')
+    rmtree(part)
+    status('update', state='downloading', message=f'downloading Spawn {manifest["version"]}')
+    fetch(manifest['url'], part, 2 << 30)
+    algorithm = 'sha512' if 'sha512' in manifest else 'sha256'
+    found = sha256(part, algorithm)
+    if found != manifest[algorithm]:
+        os.replace(part, os.path.join(staging, 'Spawn.AppImage.rejected'))
+        raise RuntimeError(f'Spawn {manifest["version"]} failed its checksum (got {found[:12]}…); not installed')
+    appimage = os.path.join(staging, 'Spawn.AppImage')
+    os.replace(part, appimage)
+    status('update', state='staging', message=f'unpacking Spawn {manifest["version"]}')
+    extract_appimage(appimage, manifest['version'])
+    write_json(P(UPDATE_DIR + '/staged.json'), manifest, 0o600)
+    os.unlink(appimage)
+
+
+def spawn_running():
+    out = run('systemctl', '--user', '--machine=spawn@.host', 'is-active', 'spawn-app.service', check=False)
+    return out.stdout.strip() == 'active'
+
+
+def wait_stable(probe, timeout, stable, poll):
+    """True once probe() holds continuously for `stable` seconds within `timeout`."""
+    deadline = time.monotonic() + timeout
+    since = None
+    while True:
+        current = time.monotonic()
+        if probe():
+            since = since if since is not None else current
+            if current - since >= stable:
+                return True
+        else:
+            since = None
+        if current >= deadline:
+            return False
+        time.sleep(poll)
+
+
+def restart_spawn():
+    run('systemctl', '--user', '--machine=spawn@.host', 'restart', 'spawn-app.service', check=False)
+
+
+def apply_spawn(values):
+    staged = read_json(P(UPDATE_DIR + '/staged.json'))
+    new, live, prev = P('/opt/spawn.new'), P('/opt/spawn'), P('/opt/spawn.prev')
+    if not staged or not os.path.isdir(new):
+        return None
+    check_tree(new, staged['version'])
+    old_version = installed_spawn_version()
+    status('update', state='applying', message=f'installing Spawn {staged["version"]}')
+    rename_exchange(new, live)          # /opt/spawn is the new release, atomically
+    rmtree(prev)
+    os.rename(new, prev)                # the release we replaced is kept for rollback
+    os.unlink(P(UPDATE_DIR + '/staged.json'))
+    restart_spawn()
+    if wait_stable(spawn_running, number(values, 'SPAWN_START_SECONDS'),
+                   min(10.0, number(values, 'HEALTH_STABLE_SECONDS')), number(values, 'HEALTH_POLL_SECONDS')):
+        return staged['version']
+    # The new release never settled: put the previous one back, once.
+    rename_exchange(prev, live)
+    failed = P('/opt/spawn.failed')
+    rmtree(failed)
+    os.rename(prev, failed)
+    restart_spawn()
+    held = read_json(P(UPDATE_DIR + '/spawn-hold.json'), {}) or {}
+    held['version'] = staged['version']
+    write_json(P(UPDATE_DIR + '/spawn-hold.json'), held, 0o600)
+    raise RuntimeError(f'Spawn {staged["version"]} did not start; restored {old_version}')
+
+
+def rollback_spawn():
+    prev, live = P('/opt/spawn.prev'), P('/opt/spawn')
+    if not os.path.isdir(prev):
+        raise Refused('no previous Spawn release to roll back to')
+    rename_exchange(prev, live)
+    restart_spawn()
+    log(f'restored Spawn {installed_spawn_version()}; the replaced release is /opt/spawn.prev')
+
+
+# ── Spawn Point updates ─────────────────────────────────────────────────────
+#
+# A release is a channel manifest, spawn-point-ota.json {version, url, sha256},
+# signed with minisign (spawn-point-ota.json.minisig), and a tar.xz bundle:
+#   release.json      {version, files: {path: {sha256, mode}}}
+#   files/<path>      every overlay file, path relative to /
+#   post-install.sh   optional, idempotent, runs as root after the files land
+# scripts/make-ota.py builds and signs both from this project's overlay.
+
+def installed_point():
+    return read_json(P(POINT_RELEASE), {}) or {}
+
+
+def point_allowed(rel):
+    parts = rel.split('/')
+    return (not rel.startswith('/') and '' not in parts and '.' not in parts and '..' not in parts
+            and rel.startswith(POINT_PREFIXES) and not rel.startswith(POINT_DIR.lstrip('/') + '/release.json'))
+
+
+def read_point_manifest(url):
+    if not os.path.isfile(P(POINT_KEY)):
+        raise Refused('Spawn Point updates have no signing key on this console')
+    staging = P(UPDATE_DIR + '/staging')
+    os.makedirs(staging, mode=0o700, exist_ok=True)
+    target, sig = os.path.join(staging, 'point.json'), os.path.join(staging, 'point.json.minisig')
+    for path in (target, sig):
+        rmtree(path)
+    fetch(url, target, 65536)
+    fetch(url + '.minisig', sig, 8192)
+    if run('minisign', '-V', '-q', '-p', P(POINT_KEY), '-m', target, '-x', sig, check=False).returncode != 0:
+        raise RuntimeError('the Spawn Point update is not signed by this console\'s release key; not installed')
+    manifest = read_json(target)
+    if not isinstance(manifest, dict) or version_tuple(manifest.get('version')) is None:
+        raise RuntimeError('Spawn Point manifest has no MAJOR.MINOR.PATCH version')
+    bundle = urllib.parse.urljoin(url, str(manifest.get('url', '')))
+    if not bundle.startswith('https://'):
+        raise RuntimeError('Spawn Point bundle url must be https://')
+    if not re.fullmatch(r'[0-9a-f]{64}', str(manifest.get('sha256', ''))):
+        raise RuntimeError('Spawn Point manifest sha256 must be 64 lowercase hex digits')
+    return {'url': bundle, 'version': manifest['version'], 'sha256': manifest['sha256']}
+
+
+def check_point_tree(tree, version):
+    """Every file the release lists is present, matches, and stays in bounds."""
+    release = read_json(os.path.join(tree, 'release.json'))
+    if not isinstance(release, dict) or release.get('version') != version:
+        raise RuntimeError(f'Spawn Point bundle is not release {version}')
+    files = release.get('files')
+    if not isinstance(files, dict) or not files:
+        raise RuntimeError('Spawn Point bundle lists no files')
+    for rel, meta in files.items():
+        if not point_allowed(rel):
+            raise RuntimeError(f'Spawn Point bundle writes outside its area: {rel}')
+        mode = meta.get('mode') if isinstance(meta, dict) else None
+        if not isinstance(mode, int) or mode & ~0o755:
+            raise RuntimeError(f'Spawn Point bundle gives {rel} an unsafe mode')
+        path = os.path.join(tree, 'files', rel)
+        if os.path.islink(path) or not os.path.isfile(path) or sha256(path) != meta.get('sha256'):
+            raise RuntimeError(f'Spawn Point bundle file {rel} is missing or altered')
+    return release
+
+
+def stage_point(manifest):
+    staged = read_json(P(UPDATE_DIR + '/point-staged.json'))
+    tree = P(UPDATE_DIR + '/point-new')
+    if staged == manifest and os.path.isdir(tree):
+        return
+    staging = P(UPDATE_DIR + '/staging')
+    part = os.path.join(staging, 'point.tar.xz.part')
+    rmtree(part)
+    status('update', state='downloading', message=f'downloading Spawn Point {manifest["version"]}')
+    fetch(manifest['url'], part, 512 << 20)
+    if sha256(part) != manifest['sha256']:
+        os.replace(part, os.path.join(staging, 'point.tar.xz.rejected'))
+        raise RuntimeError(f'Spawn Point {manifest["version"]} failed its checksum; not installed')
+    status('update', state='staging', message=f'unpacking Spawn Point {manifest["version"]}')
+    rmtree(tree)
+    os.makedirs(tree, mode=0o700)
+    with tarfile.open(part, 'r:xz') as archive:
+        for member in archive:
+            name = member.name
+            parts = name.split('/')
+            if name.startswith('/') or '..' in parts or not (member.isfile() or member.isdir()):
+                raise RuntimeError(f'Spawn Point bundle has an unsafe entry: {name}')
+            if not (name in ('release.json', 'post-install.sh', 'files') or name.startswith('files/')):
+                raise RuntimeError(f'Spawn Point bundle has an unexpected entry: {name}')
+            out = os.path.join(tree, name)
+            if member.isdir():
+                os.makedirs(out, mode=0o700, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
+            with archive.extractfile(member) as source, open(out, 'xb') as sink:
+                shutil.copyfileobj(source, sink)
+    check_point_tree(tree, manifest['version'])
+    os.unlink(part)
+    write_json(P(UPDATE_DIR + '/point-staged.json'), manifest, 0o600)
+
+
+def install_point(staged):
+    """Copy the staged files into place (each by atomic rename), drop files the
+    previous release had and this one doesn't, then run the release's hook."""
+    tree = P(UPDATE_DIR + '/point-new')
+    release = check_point_tree(tree, staged['version'])
+    old = installed_point().get('files', {})
+    for rel, meta in sorted(release['files'].items()):
+        destination = P('/' + rel)
+        os.makedirs(os.path.dirname(destination), mode=0o755, exist_ok=True)
+        if os.path.islink(destination) or os.path.isdir(destination):
+            raise RuntimeError(f'{rel} is not a plain file on this console; not overwritten')
+        tmp = destination + '.spawn-ota'
+        shutil.copyfile(os.path.join(tree, 'files', rel), tmp)
+        os.chmod(tmp, meta['mode'])
+        if not SEAM.test:
+            os.chown(tmp, 0, 0)
+        os.replace(tmp, destination)
+    for rel in sorted(set(old) - set(release['files'])):
+        path = P('/' + rel)
+        if point_allowed(rel) and os.path.isfile(path) and not os.path.islink(path):
+            os.unlink(path)
+    hook = os.path.join(tree, 'post-install.sh')
+    if os.path.isfile(hook):
+        run('bash', hook, capture=False, timeout=1800)
+    run('sync')
+    write_json(P(POINT_RELEASE), {'version': release['version'], 'files': release['files'],
+                                  'installed_at': now()})
+    run('systemctl', 'daemon-reload', check=False)
+    rmtree(tree)
+    os.unlink(P(UPDATE_DIR + '/point-staged.json'))
+
+
+# ── system updates ──────────────────────────────────────────────────────────
+
+def pending_upgrades():
+    out = run('checkupdates', check=False, timeout=600)
+    if out.returncode == 2:
+        return []
+    if out.returncode != 0:
+        raise RuntimeError('could not check for system updates' + (f': {out.stderr.strip()}' if out.stderr else ''))
+    lines = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[2] == '->':
+            lines.append(f'{parts[0]} {parts[3]}')
+    return sorted(lines)
+
+
+def upgrade_set_id(lines):
+    return hashlib.sha256('\n'.join(lines).encode()).hexdigest()
+
+
+def apply_root(lines, point):
+    """System packages and a Spawn Point release under one snapper pre-snapshot
+    and one armed boot-health check, so a failed boot rolls back both.
+    Returns (what was done, what was refused)."""
+    hold = read_json(P(HOLD)) or {}
+    refused = []
+    if lines and hold.get('upgrade_set') == upgrade_set_id(lines):
+        refused.append('these system updates were rolled back after a failed boot; waiting for newer packages')
+        lines = []
+    if point and hold.get('point_version') == point['version']:
+        refused.append(f'Spawn Point {point["version"]} was rolled back after a failed boot; waiting for a newer release')
+        point = None
+    if not lines and not point:
+        if refused:
+            raise Refused('; '.join(refused))
+        return [], []
+    configs = run('snapper', '--csvout', 'list-configs').stdout.splitlines()
+    if not any(line.split(',')[0] == 'root' for line in configs[1:]):
+        raise Refused('snapper has no root config, so an update could not be rolled back')
+    status('update', state='updating-system', message='taking a snapshot before updating')
+    pre = run('snapper', '-c', 'root', 'create', '--type', 'pre', '--print-number',
+              '--cleanup-algorithm', 'number', '--description', 'spawn-point system update').stdout.strip()
+    if not pre.isdigit():
+        raise RuntimeError(f'snapper did not report a snapshot number: {pre!r}')
+    # Armed before anything changes: a power cut mid-update must still get a health check.
+    write_json(P(HEALTH_MARKER), {'pre': int(pre), 'update_boot_id': boot_id(), 'armed_at': now(),
+                                  'upgrade_set': upgrade_set_id(lines) if lines else None,
+                                  'point_version': point['version'] if point else None,
+                                  'evaluations': []}, 0o600)
+    done = []
+    try:
+        if point:
+            status('update', state='updating-system', message=f'installing Spawn Point {point["version"]}')
+            install_point(point)
+            done.append(f'Spawn Point {point["version"]} installed')
+        if lines:
+            status('update', state='updating-system', message=f'installing {len(lines)} system updates')
+            result = run('pacman', '-Syu', '--noconfirm', check=False, capture=False, timeout=6 * 3600)
+            if result.returncode != 0:
+                raise RuntimeError(f'pacman -Syu failed ({result.returncode}); the next boot is checked and can roll back')
+            done.append('system updated')
+    finally:
+        run('snapper', '-c', 'root', 'create', '--type', 'post', '--pre-number', pre,
+            '--cleanup-algorithm', 'number', '--description', 'spawn-point system update', check=False)
+    return done, refused
+
+
+# ── update commands ─────────────────────────────────────────────────────────
+
+def cmd_check(values):
+    current = installed_spawn_version()
+    if values['SPAWN_MANIFEST_URL']:
+        source, url, reader = 'pinned', values['SPAWN_MANIFEST_URL'], read_manifest
+    elif values['SPAWN_FEED_URL']:
+        source, url, reader = 'official', values['SPAWN_FEED_URL'], read_feed
+    else:
+        source, url, reader = 'none', '', None
+    spawn = {'current': current, 'available': None, 'staged': False, 'source': source}
+    point = {'current': installed_point().get('version'), 'available': None, 'staged': False,
+             'source': 'signed' if values['POINT_FEED_URL'] and values['POINT_UPDATES'] == 'yes' else 'none'}
+    messages, errors = [], []
+    status('update', state='checking', message='checking for updates', error=None, spawn=spawn, point=point)
+    if not url:
+        messages.append('Spawn: no update source configured')
+    else:
+        try:
+            manifest = reader(url)
+            held = (read_json(P(UPDATE_DIR + '/spawn-hold.json'), {}) or {}).get('version')
+            if version_tuple(current) and version_tuple(manifest['version']) <= version_tuple(current):
+                messages.append(f'Spawn {current} is up to date')
+            elif held == manifest['version']:
+                messages.append(f'Spawn {held} failed to start earlier; waiting for a newer release')
+            else:
+                spawn['available'] = manifest['version']
+                stage_spawn(manifest)
+                spawn['staged'] = True
+                messages.append(f'Spawn {manifest["version"]} is ready to install')
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    if point['source'] == 'signed':
+        try:
+            manifest = read_point_manifest(values['POINT_FEED_URL'])
+            hold = read_json(P(HOLD)) or {}
+            have = version_tuple(point['current']) or (0, 0, 0)
+            if version_tuple(manifest['version']) <= have:
+                messages.append(f'Spawn Point {point["current"]} is up to date')
+            elif hold.get('point_version') == manifest['version']:
+                point['held'] = True
+                messages.append(f'Spawn Point {manifest["version"]} was rolled back; waiting for a newer release')
+            else:
+                point['available'] = manifest['version']
+                stage_point(manifest)
+                point['staged'] = True
+                messages.append(f'Spawn Point {manifest["version"]} is ready to install')
+        except Refused as refusal:
+            messages.append(str(refusal))
+        except (RuntimeError, OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    system = {'pending': None, 'held': False}
+    if values['SYSTEM_UPDATES'] != 'yes':
+        messages.append('system updates are turned off')
+        system['pending'] = 0
+    else:
+        try:
+            lines = pending_upgrades()
+            system['pending'] = len(lines)
+            hold = read_json(P(HOLD))
+            system['held'] = bool(lines and hold and hold.get('upgrade_set') == upgrade_set_id(lines))
+            if system['held']:
+                messages.append('system updates are held after a rollback')
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    status('update', state='error' if errors else 'idle', error='; '.join(errors) or None,
+           message='; '.join(messages) or 'checked', spawn=spawn, point=point, system=system)
+    return 1 if errors else 0
+
+
+def cmd_apply(values, include_spawn=True):
+    errors, done = [], []
+    if include_spawn:
+        try:
+            version = apply_spawn(values)
+            if version:
+                done.append(f'Spawn {version} installed')
+                status('update', spawn={'current': version, 'available': None, 'staged': False})
+        except (RuntimeError, OSError) as error:
+            errors.append(str(error))
+            status('update', spawn={'current': installed_spawn_version(), 'staged': False})
+    point = read_json(P(UPDATE_DIR + '/point-staged.json'))
+    if not (point and values['POINT_UPDATES'] == 'yes' and os.path.isdir(P(UPDATE_DIR + '/point-new'))):
+        point = None
+    lines = []
+    if values['SYSTEM_UPDATES'] == 'yes':
+        try:
+            lines = pending_upgrades()
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    try:
+        finished, refused = apply_root(lines, point)
+        errors.extend(refused)
+        done.extend(finished)
+        if finished:
+            done.append('restart to finish')
+            system = {'rebootRequired': True, 'held': False, **({'pending': 0} if lines else {})}
+            status('update', system=system,
+                   point={'current': installed_point().get('version'), 'available': None, 'staged': False})
+    except Refused as refusal:
+        errors.append(str(refusal))
+        status('update', system={'held': 'system updates were rolled back' in str(refusal)})
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        errors.append(str(error))
+        status('update', system={'rebootRequired': True})
+    status('update', state='error' if errors else 'done', error='; '.join(errors) or None,
+           message='; '.join(done) or 'nothing to install')
+    return 1 if errors else 0
+
+
+def cmd_auto(values):
+    check = cmd_check(values)
+    applied = cmd_apply(values, include_spawn=values['AUTO_APPLY_SPAWN'] == 'yes')
+    return check or applied
+
+
+# ── root swap (factory reset and boot-health rollback) ──────────────────────
+
+def top(*parts):
+    return os.path.join(SEAM.top, *parts)
+
+
+def root_device():
+    fstype = run('findmnt', '-no', 'FSTYPE', '/').stdout.strip()
+    options = run('findmnt', '-no', 'OPTIONS', '/').stdout.strip().split(',')
+    if fstype != 'btrfs' or not any(o in ('subvol=/@', 'subvol=@') for o in options):
+        raise Refused('this needs the standard Omarchy btrfs layout (root on subvol=@)')
+    device = re.sub(r'\[.*\]$', '', run('findmnt', '-no', 'SOURCE', '/').stdout.strip())
+    if not device:
+        raise Refused('could not find the root device')
+    return device
+
+
+def mount_top(device):
+    os.makedirs(SEAM.top, mode=0o700, exist_ok=True)
+    if run('findmnt', '-rn', SEAM.top, check=False).returncode != 0:
+        run('mount', '-o', 'subvolid=5', device, SEAM.top)
+
+
+def umount_top():
+    run('umount', '-R', SEAM.top, check=False)
+
+
+def is_subvolume(path):
+    return os.path.isdir(path) and run('btrfs', 'subvolume', 'show', path, check=False).returncode == 0
+
+
+def delete_subvolume(path):
+    if os.path.lexists(path):
+        run('btrfs', 'subvolume', 'delete', '--recursive', path)
+
+
+SYNC_UNITS = ('limine-snapper-sync.service', 'limine-snapper-sync.path', 'limine-snapper-watcher.service')
+
+
+def hold_snapshot_sync():
+    """Like Omarchy's reset: keep limine-snapper-sync from rewriting limine.conf
+    behind the staged rebuild. A runtime mask ends with the reboot; returns the
+    units that were running so a failed attempt can put them back."""
+    active = [u for u in SYNC_UNITS
+              if run('systemctl', 'is-active', '--quiet', u, check=False).returncode == 0]
+    for unit in SYNC_UNITS:
+        run('systemctl', 'mask', '--runtime', '--now', unit, check=False)
+    return active
+
+
+def release_snapshot_sync(active):
+    for unit in SYNC_UNITS:
+        run('systemctl', 'unmask', '--runtime', unit, check=False)
+    for unit in active:
+        run('systemctl', 'start', '--no-block', unit, check=False)
+
+
+def wifi_profiles(directory):
+    found = []
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return found
+    for name in names:
+        path = os.path.join(directory, name)
+        if not name.endswith('.nmconnection') or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        with open(path, errors='replace') as stream:
+            text = stream.read()
+        if name.startswith('spawn-wifi-') or re.search(r'^type=(wifi|802-11-wireless)\s*$', text, re.M):
+            found.append(path)
+    return found
+
+
+def carry_wifi(next_root, keep):
+    """Drop the staged root's Wi-Fi profiles; with keep, copy in the current ones."""
+    target = os.path.join(next_root, WIFI_DIR.lstrip('/'))
+    for path in wifi_profiles(target):
+        os.unlink(path)
+    if not keep:
+        return []
+    os.makedirs(target, mode=0o700, exist_ok=True)
+    kept = []
+    for path in wifi_profiles(P(WIFI_DIR)):
+        destination = os.path.join(target, os.path.basename(path))
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with open(path, 'rb') as source, os.fdopen(fd, 'wb') as out:
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(destination, 0o600)
+        if not SEAM.test:
+            os.chown(destination, 0, 0)
+        kept.append(os.path.basename(path))
+    return kept
+
+
+ESP_PATHS = ('limine.conf', 'EFI/Linux', 'EFI/limine', 'EFI/BOOT')
+
+
+def esp_of(next_root):
+    with open(os.path.join(next_root, 'etc/fstab')) as stream:
+        for line in stream:
+            fields = line.split()
+            if len(fields) >= 3 and not fields[0].startswith('#') and fields[2] == 'vfat' \
+                    and re.fullmatch(r'/(boot|efi)(/.*)?', fields[1]):
+                source = fields[0]
+                if source.startswith('UUID='):
+                    source = '/dev/disk/by-uuid/' + source[5:]
+                elif source.startswith('PARTUUID='):
+                    source = '/dev/disk/by-partuuid/' + source[9:]
+                return fields[1], source
+    raise RuntimeError('could not find the ESP in the staged /etc/fstab')
+
+
+def backup_esp(esp):
+    backup = tempfile.mkdtemp(prefix='spawn-point-esp-', dir=P('/var/tmp'))
+    for item in ESP_PATHS:
+        source = os.path.join(esp, item)
+        if os.path.isdir(source):
+            shutil.copytree(source, os.path.join(backup, item), copy_function=shutil.copyfile)
+        elif os.path.isfile(source):
+            os.makedirs(os.path.dirname(os.path.join(backup, item)), exist_ok=True)
+            shutil.copyfile(source, os.path.join(backup, item))
+    return backup
+
+
+def restore_esp(esp, backup):
+    for item in ESP_PATHS:
+        rmtree(os.path.join(esp, item))
+        saved = os.path.join(backup, item)
+        if os.path.isdir(saved):
+            shutil.copytree(saved, os.path.join(esp, item), copy_function=shutil.copyfile)
+        elif os.path.isfile(saved):
+            shutil.copyfile(saved, os.path.join(esp, item))
+
+
+def verify_limine(esp, next_root):
+    """Port of Omarchy's verify_limine_hashes: every blake2b in our entry must match."""
+    with open(os.path.join(next_root, 'etc/machine-id')) as stream:
+        machine_id = stream.read().strip()
+    mine, checked = False, 0
+    with open(os.path.join(esp, 'limine.conf')) as stream:
+        for line in stream:
+            if re.match(r'^/[^/]', line):
+                mine = False
+            if re.match(rf'^\s*comment: machine-id={re.escape(machine_id)}(\s|$)', line):
+                mine = True
+            if not mine:
+                continue
+            for path, digest in re.findall(r'boot\(\):(/[^#\s]*)#([0-9a-f]+)', line):
+                if '/limine_history/' in path:
+                    continue
+                file = os.path.join(esp, path.lstrip('/'))
+                if not os.path.isfile(file):
+                    raise RuntimeError(f'limine.conf points at missing {path}')
+                value = hashlib.blake2b()
+                with open(file, 'rb') as blob:
+                    for block in iter(lambda: blob.read(1 << 20), b''):
+                        value.update(block)
+                if value.hexdigest() != digest:
+                    raise RuntimeError(f'limine.conf hash for {path} does not match the rebuilt file')
+                checked += 1
+    if not checked:
+        raise RuntimeError('limine.conf has no rebuilt boot entry for this system')
+
+
+def rebuild_boot(next_root):
+    """Boot files from the staged root, so its kernel matches its modules. Returns the ESP backup."""
+    if not os.access(os.path.join(next_root, 'usr/bin/limine-update'), os.X_OK):
+        raise Refused('the staged system has no limine-update; only Limine installs are supported')
+    esp_mount, device = esp_of(next_root)
+    os.makedirs(SEAM.esp, mode=0o700, exist_ok=True)
+    run('mount', device, SEAM.esp)
+    backup = backup_esp(SEAM.esp)
+    bound = []
+    try:
+        run('mount', '--bind', SEAM.esp, next_root + esp_mount)
+        bound.append(next_root + esp_mount)
+        for directory in ('proc', 'sys', 'dev', 'run'):
+            run('mount', '--rbind', '/' + directory, os.path.join(next_root, directory))
+            bound.append(os.path.join(next_root, directory))
+            run('mount', '--make-rslave', os.path.join(next_root, directory))
+        log('rebuilding boot files from the staged system')
+        run('chroot', next_root, '/usr/bin/limine-update', timeout=1800)
+        verify_limine(SEAM.esp, next_root)
+    except BaseException:
+        unbind(bound)
+        restore_esp(SEAM.esp, backup)
+        run('umount', SEAM.esp, check=False)
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+    unbind(bound)
+    return backup
+
+
+def unbind(bound):
+    for path in reversed(bound):
+        run('umount', '-R', path, check=False)
+
+
+def swap_root(source, prepare, marker):
+    """Clone source to @spawn-next, let prepare() edit it, rebuild boot, swap @. Returns the old name."""
+    next_root = top(NEXT)
+    delete_subvolume(next_root)
+    run('btrfs', 'subvolume', 'snapshot', source, next_root)
+    backup = None
+    try:
+        prepare(next_root)
+        old = f'{OLD_PREFIX}{int(time.time())}'
+        marker = dict(marker, old=old, created=now())
+        write_json(os.path.join(next_root, SWAP_MARKER.lstrip('/')), marker, 0o600)
+        backup = rebuild_boot(next_root)
+        os.rename(top('@'), top(old))
+        try:
+            os.rename(next_root, top('@'))
+        except OSError:
+            os.rename(top(old), top('@'))
+            raise
+    except BaseException:
+        if backup:
+            restore_esp(SEAM.esp, backup)
+        if os.path.isdir(top('@')):
+            delete_subvolume(next_root)
+        raise
+    finally:
+        run('umount', SEAM.esp, check=False)
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
+    run('sync')
+    return old
+
+
+def reboot():
+    run('systemctl', 'reboot', check=False)
+
+
+# ── factory reset ───────────────────────────────────────────────────────────
+
+def cmd_factory_reset(mode):
+    if mode not in ('keep-wifi', 'full'):
+        print('usage: factory-reset keep-wifi|full', file=sys.stderr)
+        return 2
+    status('factory-reset', state='starting', mode=mode, message='checking the factory snapshot', error=None)
+    try:
+        with Lock():
+            device = root_device()
+            mount_top(device)
+            try:
+                factory = top('@factory')
+                if not is_subvolume(factory):
+                    raise Refused('no factory snapshot (@factory) on this disk; reinstall to get one')
+                ro = run('btrfs', 'property', 'get', '-ts', factory, 'ro', check=False).stdout.strip()
+                if ro != 'ro=true':
+                    raise Refused('the factory snapshot is not read-only; refusing to trust it')
+                held = hold_snapshot_sync()
+                status('factory-reset', state='staging', message='preparing the factory system')
+                kept = []
+
+                def prepare(next_root):
+                    kept.extend(carry_wifi(next_root, keep=mode == 'keep-wifi'))
+
+                try:
+                    swap_root(factory, prepare, {'reason': 'factory', 'mode': mode})
+                except BaseException:
+                    release_snapshot_sync(held)
+                    raise
+            finally:
+                umount_top()
+        status('factory-reset', state='rebooting', message='restarting into the factory system',
+               wifi_kept=kept)
+        reboot()
+        return 0
+    except Refused as refusal:
+        status('factory-reset', state='refused', message=str(refusal), error=str(refusal))
+        return 3
+    except Exception as error:  # noqa: BLE001 - every failure must reach the overlay
+        status('factory-reset', state='error', message='reset failed; nothing was changed', error=str(error))
+        return 1
+
+
+# ── boot-health rollback ────────────────────────────────────────────────────
+
+def session_reached():
+    display = run('loginctl', 'show-user', 'spawn', '--property=Display', '--value', check=False).stdout.strip()
+    if not display:
+        return False
+    active = run('loginctl', 'show-session', display, '--property=Active', '--value', check=False).stdout.strip()
+    return active == 'yes' and spawn_running()
+
+
+def cmd_health(values):
+    marker_path = P(HEALTH_MARKER)
+    marker = read_json(marker_path)
+    if not marker:
+        return 0
+    current = boot_id()
+    if marker.get('update_boot_id') == current:
+        return 0  # the update ran during this boot; the next boot is the one to judge
+    if marker.get('rollback_attempted'):
+        # An automatic rollback already started once. Never try again.
+        status('update', state='error', error='an automatic rollback did not complete; the owner must check this system',
+               system={'rollback': 'incomplete'})
+        return 1
+    if current not in marker.setdefault('evaluations', []):
+        marker['evaluations'].append(current)
+        write_json(marker_path, marker, 0o600)
+    status('update', state='verifying', message='checking that the console starts after the update')
+    healthy = wait_stable(session_reached, number(values, 'HEALTH_TIMEOUT_MINUTES') * 60,
+                          number(values, 'HEALTH_STABLE_SECONDS'), number(values, 'HEALTH_POLL_SECONDS'))
+    if healthy:
+        os.unlink(marker_path)
+        status('update', state='idle', message='update verified', system={'rebootRequired': False})
+        return 0
+    # Durable before anything changes: whatever happens next, this marker can
+    # never start a second rollback.
+    marker['rollback_attempted'] = now()
+    write_json(marker_path, marker, 0o600)
+    status('update', state='rolling-back', message='the console did not start after the update; rolling back')
+    try:
+        with Lock(wait=True):
+            mount_top(root_device())
+            try:
+                source = top('@', '.snapshots', str(int(marker['pre'])), 'snapshot')
+                if not is_subvolume(source):
+                    raise Refused(f'pre-update snapshot {marker["pre"]} is gone')
+                held = hold_snapshot_sync()
+
+                def prepare(next_root):
+                    carry_wifi(next_root, keep=True)
+                    write_json(os.path.join(next_root, HOLD.lstrip('/')),
+                               {'upgrade_set': marker.get('upgrade_set'), 'point_version': marker.get('point_version'),
+                                'rolled_back_at': now(), 'from_snapshot': marker['pre']}, 0o600)
+
+                try:
+                    swap_root(source, prepare, {'reason': 'rollback', 'mode': 'keep-wifi', 'pre': marker['pre']})
+                except BaseException:
+                    release_snapshot_sync(held)
+                    raise
+            finally:
+                umount_top()
+    except Exception as error:  # noqa: BLE001
+        status('update', state='error', error=f'automatic rollback failed: {error}', system={'rollback': 'failed'})
+        return 1
+    status('update', state='rebooting', message=f'restored the system from before the update (snapshot {marker["pre"]})',
+           system={'rollback': 'done'})
+    reboot()
+    return 0
+
+
+# ── first boot after a swap ─────────────────────────────────────────────────
+
+def reset_kiosk_home(mode):
+    home_top = top('@home')
+    home = os.path.join(home_top, 'spawn')
+    keep_dir = os.path.join(home_top, '.spawn-reset-keep')
+    if not os.path.isdir(keep_dir):
+        os.makedirs(keep_dir + '.tmp', mode=0o700, exist_ok=True)
+        if mode == 'keep-wifi':
+            for item in KEEP_LOGIN:
+                source = os.path.join(home, item)
+                if os.path.lexists(source):
+                    os.makedirs(os.path.dirname(os.path.join(keep_dir + '.tmp', item)), exist_ok=True)
+                    os.rename(source, os.path.join(keep_dir + '.tmp', item))
+        os.rename(keep_dir + '.tmp', keep_dir)
+    rmtree(home)
+    skeleton = P(FACTORY_HOME)
+    if os.path.isdir(skeleton):
+        shutil.copytree(skeleton, home, symlinks=True)
+        stats = {}
+        for directory, dirs, files in os.walk(skeleton):
+            for name in [directory, *[os.path.join(directory, f) for f in dirs + files]]:
+                stats[os.path.relpath(name, skeleton)] = os.lstat(name)
+        if not SEAM.test:
+            for relative, st in stats.items():
+                os.lchown(os.path.normpath(os.path.join(home, relative)), st.st_uid, st.st_gid)
+    else:
+        os.makedirs(home, mode=0o700)
+    owner = os.lstat(home)
+    for item in KEEP_LOGIN:
+        source = os.path.join(keep_dir, item)
+        if not os.path.lexists(source):
+            continue
+        destination = os.path.join(home, item)
+        parent = os.path.dirname(destination)
+        os.makedirs(parent, exist_ok=True)
+        while not SEAM.test and parent != home and parent.startswith(home + os.sep):
+            os.lchown(parent, owner.st_uid, owner.st_gid)
+            parent = os.path.dirname(parent)
+        rmtree(destination)
+        os.rename(source, destination)
+    rmtree(keep_dir)
+
+
+def move_nested(old_root, name):
+    source, destination = os.path.join(old_root, name), top('@', name)
+    if not is_subvolume(source) or is_subvolume(destination):
+        return
+    if os.path.isdir(destination):
+        if os.listdir(destination):
+            log(f'/{name} in the new root is not empty; leaving the old one for the owner')
+            return
+        os.rmdir(destination)
+    os.rename(source, destination)
+
+
+def cmd_finish():
+    marker_path = P(SWAP_MARKER)
+    marker = read_json(marker_path)
+    if not marker:
+        return 0
+    old = marker.get('old', '')
+    if not re.fullmatch(re.escape(OLD_PREFIX) + r'\d+', old):
+        log(f'refusing a malformed root-swap marker: {old!r}')
+        return 1
+    try:
+        mount_top(root_device())
+        try:
+            old_root = top(old)
+            if os.path.isdir(old_root):
+                move_nested(old_root, 'swap')
+                if marker['reason'] == 'rollback':
+                    move_nested(old_root, '.snapshots')
+                delete_subvolume(old_root)
+            snapshots = top('@', '.snapshots')
+            if not is_subvolume(snapshots):
+                rmtree(snapshots)
+                run('btrfs', 'subvolume', 'create', snapshots)
+                os.chmod(snapshots, 0o750)
+            if marker['reason'] == 'factory':
+                reset_kiosk_home(marker.get('mode'))
+        finally:
+            umount_top()
+    except Exception as error:  # noqa: BLE001 - leave the marker so the next boot retries
+        log(f'finishing the root swap failed: {error}; retrying next boot')
+        return 1
+    write_json(P(STATE_DIR + '/last-root-swap.json'), dict(marker, finished=now()), 0o644)
+    os.unlink(marker_path)
+    log(f'finished {marker["reason"]} ({marker.get("mode")})')
+    return 0
+
+
+# ── entry ───────────────────────────────────────────────────────────────────
+
+def main(argv):
+    global SEAM
+    SEAM = Seam()
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    command, rest = argv[0], argv[1:]
+    if command == 'seam-check':
+        print(json.dumps({'test': SEAM.test, 'tools': {t: SEAM.tool(t) for t in TOOLS},
+                          'root': SEAM.root, 'top': SEAM.top}))
+        return 0
+    if command == 'factory-reset':
+        return cmd_factory_reset(rest[0] if rest else '')
+    if command == 'finish':
+        return cmd_finish()
+    values = config()
+    if command == 'health':
+        return cmd_health(values)
+    if command == 'rollback-spawn':
+        try:
+            with Lock():
+                rollback_spawn()
+        except Refused as refusal:
+            print(f'spawn-update: {refusal}', file=sys.stderr)
+            return 3
+        return 0
+    if command not in ('check', 'apply', 'auto'):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        with Lock():
+            return {'check': cmd_check, 'apply': cmd_apply, 'auto': cmd_auto}[command](values)
+    except Refused as refusal:
+        status('update', notice=str(refusal))  # the running operation owns state
+        return 3
+    except Exception as error:  # noqa: BLE001
+        status('update', state='error', error=str(error))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

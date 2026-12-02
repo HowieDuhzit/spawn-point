@@ -1,0 +1,16 @@
+# VM test agent for tests/kiosk-vm (PLAN.md 1.1). Inert on real consoles:
+# ConditionVirtualization keeps it from starting on hardware at all, and inside
+# a VM the agent exits at once unless a SPAWNTEST disk with the exact marker
+# file is attached.
+[Unit]
+Description=Spawn Point VM test agent (inactive without a SPAWNTEST marker disk)
+ConditionVirtualization=vm
+After=graphical.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/spawn-kiosk/test-agent
+RuntimeMaxSec=1500
+
+[Install]
+WantedBy=graphical.target

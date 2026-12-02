@@ -1,0 +1,5 @@
+// Last in the chain: anything the spawn-kiosk rules before this one did not
+// explicitly allow is denied to the kiosk account.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "spawn") return polkit.Result.NO;
+});

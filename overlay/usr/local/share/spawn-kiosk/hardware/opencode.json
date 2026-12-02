@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+  "agents": {
+    "spawn-hardware": {
+      "description": "Review a supplied Spawn hardware inventory and propose a supported power profile",
+      "mode": "primary",
+      "steps": 1,
+      "system": "You are an advisory hardware reviewer. You have no tools. Return only the requested JSON. Never claim benchmark or GPU success without measurements.",
+      "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
+    }
+  }
+}

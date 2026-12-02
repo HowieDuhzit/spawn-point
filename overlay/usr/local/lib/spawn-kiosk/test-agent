@@ -1,0 +1,751 @@
+#!/usr/bin/python3
+"""Spawn Point VM test agent (PLAN.md 1.1 and 5.1). Runs as root from
+spawn-test-agent.service.
+
+Inert by design. It does nothing and exits at once unless all of these hold:
+  1. systemd-detect-virt reports a virtual machine (the unit also carries
+     ConditionVirtualization=vm, so on real hardware it never even starts);
+  2. a filesystem labelled SPAWNTEST is attached;
+  3. its top-level file `spawn-test` starts with the exact line MAGIC.
+The harness (tests/kiosk-vm/run.sh) attaches that disk; a real console never has
+one. Results, screenshots and logs are written back to the same disk under
+results/, which the host reads after the guest powers off.
+
+It drives the kiosk session as the `spawn` user: hyprctl, the overlay's
+`qs ipc call console ...`, and a virtual gamepad created through /dev/uinput
+inside this guest, which the real controller broker picks up like any pad.
+"""
+import errno
+import fcntl
+import glob
+import json
+import os
+import pwd
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = 1
+MAGIC = 'spawn-point-vm-test v1'
+LABEL = 'SPAWNTEST'
+MARKER_DEV = f'/dev/disk/by-label/{LABEL}'
+MOUNT = '/run/spawn-test'
+CONFIG = '/usr/local/share/spawn-kiosk/shell.qml'
+KIOSK_USER = 'spawn'
+PAGE_PORT = 18734
+EVIOCGRAB = 0x40044590
+SPAWN_CLASSES = ('Spawn', 'spawn-desktop')
+SETTINGS_PAGES = ['wifi', 'bluetooth', 'audio', 'controller', 'account', 'about']
+
+
+def inert(reason):
+    print(f'spawn-test-agent: inactive ({reason})', flush=True)
+    return 0
+
+
+def is_vm(run=subprocess.run):
+    try:
+        return run(['systemd-detect-virt', '--vm', '--quiet'], timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def marker_ok(mount):
+    try:
+        with open(os.path.join(mount, 'spawn-test')) as f:
+            lines = f.read(4096).splitlines()
+    except OSError:
+        return None
+    if not lines or lines[0].strip() != MAGIC:
+        return None
+    opts = {}
+    for line in lines[1:]:
+        key, _, value = line.partition('=')
+        opts[key.strip()] = value.strip()
+    return opts
+
+
+def gate(run=subprocess.run, exists=os.path.exists):
+    """The only way in. Returns None (stay inert) or the marker's options.
+    Checks are ordered cheapest and most decisive first; nothing is mounted or
+    changed until the machine is known to be a VM with the marker disk."""
+    if not is_vm(run):
+        return None, 'not a virtual machine'
+    if not exists(MARKER_DEV):
+        # udev may still be adding the disk this early in boot; settle once.
+        run(['udevadm', 'settle', '--timeout=10'], timeout=15)
+        if not exists(MARKER_DEV):
+            return None, 'no SPAWNTEST marker disk'
+    os.makedirs(MOUNT, exist_ok=True)
+    if run(['mount', '-t', 'vfat', '-o', 'rw,nosuid,nodev,noexec,uid=0,gid=0,fmask=0022,dmask=0022',
+            MARKER_DEV, MOUNT], timeout=30).returncode != 0:
+        return None, 'marker disk did not mount'
+    opts = marker_ok(MOUNT)
+    if opts is None:
+        run(['umount', MOUNT], timeout=30)
+        return None, 'marker file missing or wrong'
+    return opts, 'active'
+
+
+# --------------------------------------------------------------------------- run
+class Run:
+    def __init__(self, opts):
+        self.opts = opts
+        self.out = os.path.join(MOUNT, 'results')
+        self.shots = os.path.join(self.out, 'shots')
+        self.raw = os.path.join(self.out, 'raw')
+        for d in (self.out, self.shots, self.raw):
+            os.makedirs(d, exist_ok=True)
+        self.log_file = open(os.path.join(self.out, 'agent.log'), 'a', buffering=1)
+        self.scenarios = []
+        self.needed = set()
+        self.shot_index = 0
+        self.summary = {'agent': 'running', 'version': VERSION, 'scenarios': self.scenarios,
+                        'boot': {}, 'packages_needed': [], 'environment': {}}
+        user = pwd.getpwnam(KIOSK_USER)
+        self.uid, self.gid = user.pw_uid, user.pw_gid
+        self.runtime = f'/run/user/{self.uid}'
+        self.env = {}
+        self.pad = None
+        self.events = []
+        self.requests = []
+        self.events_lock = threading.Lock()
+
+    # -- plumbing ----------------------------------------------------------------
+    def log(self, msg):
+        line = f'[{time.monotonic():9.2f}] {msg}'
+        print(line, flush=True)
+        self.log_file.write(line + '\n')
+
+    def serial(self, text):
+        try:
+            with open('/dev/ttyS0', 'w') as tty:
+                tty.write(f'\r\n{text}\r\n')
+        except OSError:
+            pass
+
+    def write_json(self, name, data):
+        with open(os.path.join(self.out, name), 'w') as f:
+            json.dump(data, f, indent=2)
+            f.write('\n')
+
+    def save_raw(self, name, text):
+        with open(os.path.join(self.raw, name), 'w') as f:
+            f.write(text if isinstance(text, str) else repr(text))
+
+    def user_env(self):
+        env = {'XDG_RUNTIME_DIR': self.runtime, 'HOME': f'/home/{KIOSK_USER}', 'USER': KIOSK_USER,
+               'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
+               'DBUS_SESSION_BUS_ADDRESS': f'unix:path={self.runtime}/bus'}
+        env.update(self.env)
+        return env
+
+    def as_user(self, args, timeout=15, binary=False, check=False):
+        cmd = ['runuser', '-u', KIOSK_USER, '--', 'env', '-i'] + [f'{k}={v}' for k, v in self.user_env().items()] + list(args)
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.log(f'timeout: {" ".join(args)}')
+            return 124, b'' if binary else '', 'timeout'
+        out = p.stdout if binary else p.stdout.decode('utf-8', 'replace')
+        if p.returncode and not binary:
+            self.log(f'rc={p.returncode}: {" ".join(args)}: {p.stderr.decode("utf-8", "replace").strip()[:300]}')
+        return p.returncode, out, p.stderr.decode('utf-8', 'replace')
+
+    def spawn_user_bg(self, args):
+        cmd = ['runuser', '-u', KIOSK_USER, '--', 'env', '-i'] + [f'{k}={v}' for k, v in self.user_env().items()] + ['setsid'] + list(args)
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def hypr(self, *args):
+        rc, out, _ = self.as_user(['hyprctl', '-j', *args])
+        if rc:
+            return None
+        try:
+            return json.loads(out)
+        except ValueError:
+            return None
+
+    def dispatch(self, lua):
+        """hyprctl dispatch on the kiosk compositor (Lua-config Hyprland: hl.dsp.* syntax)."""
+        rc, out, _ = self.as_user(['hyprctl', 'dispatch', lua])
+        return rc == 0 and out.strip() == 'ok'
+
+    def qs(self, method, *args):
+        rc, out, err = self.as_user(['qs', '-p', CONFIG, 'ipc', '--any-display', 'call', 'console', method, *args])
+        return (out.strip() if rc == 0 else None), err
+
+    def clients(self):
+        return self.hypr('clients') or []
+
+    def layer_namespaces(self):
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if 'namespace' in node:
+                    found.append(node['namespace'])
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+        walk(self.hypr('layers'))
+        return found
+
+    def special_visible(self):
+        mons = self.hypr('monitors') or []
+        return [m.get('specialWorkspace', {}).get('name', '') for m in mons if m.get('specialWorkspace', {}).get('name')]
+
+    def cursor(self):
+        data = self.hypr('cursorpos')
+        if isinstance(data, dict) and 'x' in data:
+            return float(data['x']), float(data['y'])
+        rc, out, _ = self.as_user(['hyprctl', 'cursorpos'])
+        try:
+            x, y = out.split(',')
+            return float(x), float(y)
+        except ValueError:
+            return None
+
+    def shot(self, name):
+        self.shot_index += 1
+        fname = f'{self.shot_index:02d}-{name}.png'
+        self.serial(f'SPAWN-TEST-SHOT {self.shot_index:02d}-{name}')
+        if 'grim' in self.needed:
+            time.sleep(1.5)
+            return None
+        rc, data, err = self.as_user(['grim', '-t', 'png', '-l', '1', '-'], timeout=30, binary=True)
+        if rc == 0 and data:
+            with open(os.path.join(self.shots, fname), 'wb') as f:
+                f.write(data)
+        else:
+            self.log(f'grim failed rc={rc}: {err.strip()[:200]}')
+            if rc == 127 or 'No such file' in err or 'not found' in err:
+                self.needed.add('grim')
+        time.sleep(1.5)  # give the host's serial-triggered screendump a stable frame
+        return fname if rc == 0 else None
+
+    def scenario(self, name, fn):
+        self.log(f'== {name}')
+        started = time.monotonic()
+        rec = {'name': name, 'status': 'fail', 'detail': '', 'shots': []}
+        self.current = rec
+        try:
+            status, detail = fn()
+            rec['status'], rec['detail'] = status, detail
+        except Exception as exc:  # a broken scenario must not stop the others
+            rec['detail'] = f'{type(exc).__name__}: {exc}'
+        rec['seconds'] = round(time.monotonic() - started, 2)
+        self.log(f'   {rec["status"]}: {rec["detail"]}')
+        self.scenarios.append(rec)
+        self.write_json('summary.json', self.summary)
+
+    def snap(self, name):
+        f = self.shot(name)
+        if f:
+            self.current['shots'].append(f)
+
+    def wait(self, pred, timeout, interval=0.5):
+        end = time.monotonic() + timeout
+        while True:
+            value = pred()
+            if value or time.monotonic() >= end:
+                return value
+            time.sleep(interval)
+
+    # -- local test page ---------------------------------------------------------
+    def start_page_server(self):
+        agent = self
+        page = PAGE_HTML.encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                url = urllib.parse.urlparse(self.path)
+                agent.requests.append(f'{time.monotonic():.2f} GET {self.path[:120]}')
+                if url.path == '/event':
+                    q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+                    q['t'] = round(time.monotonic(), 2)
+                    with agent.events_lock:
+                        agent.events.append(q)
+                    body = b'ok'
+                    ctype = 'text/plain'
+                else:
+                    body, ctype = page, 'text/html; charset=utf-8'
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', PAGE_PORT), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def last_event(self, kind):
+        with self.events_lock:
+            for e in reversed(self.events):
+                if e.get('type') == kind:
+                    return e
+        return None
+
+    # -- virtual gamepad ---------------------------------------------------------
+    def make_pad(self):
+        from evdev import UInput, AbsInfo, ecodes as E
+        self.E = E
+        stick = AbsInfo(value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0)
+        trig = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
+        hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
+        caps = {E.EV_KEY: [E.BTN_SOUTH, E.BTN_EAST, E.BTN_NORTH, E.BTN_WEST, E.BTN_TL, E.BTN_TR,
+                           E.BTN_SELECT, E.BTN_START, E.BTN_MODE, E.BTN_THUMBL, E.BTN_THUMBR],
+                E.EV_ABS: [(E.ABS_X, stick), (E.ABS_Y, stick), (E.ABS_RX, stick), (E.ABS_RY, stick),
+                           (E.ABS_Z, trig), (E.ABS_RZ, trig), (E.ABS_HAT0X, hat), (E.ABS_HAT0Y, hat)]}
+        # pid.codes test VID; capabilities alone make udev tag it ID_INPUT_JOYSTICK.
+        self.pad = UInput(caps, name='Spawn Point VM test pad', vendor=0x1209, product=0x5350,
+                          version=1, bustype=E.BUS_USB)
+        time.sleep(1)
+        self.pad_path = self.find_pad_node()
+        self.log(f'virtual gamepad at {self.pad_path}')
+        return self.pad_path
+
+    def find_pad_node(self):
+        dev = getattr(self.pad, 'device', None)
+        if dev is not None and getattr(dev, 'path', None):
+            return dev.path
+        for name_file in glob.glob('/sys/class/input/event*/device/name'):
+            with open(name_file) as f:
+                if f.read().strip() == 'Spawn Point VM test pad':
+                    return '/dev/input/' + name_file.split('/')[4]
+        return None
+
+    def press(self, code, hold=0.08, gap=0.35):
+        E = self.E
+        self.pad.write(E.EV_KEY, code, 1); self.pad.syn()
+        time.sleep(hold)
+        self.pad.write(E.EV_KEY, code, 0); self.pad.syn()
+        time.sleep(gap)
+
+    def chord(self, a, b):
+        E = self.E
+        self.pad.write(E.EV_KEY, a, 1); self.pad.syn(); time.sleep(0.05)
+        self.pad.write(E.EV_KEY, b, 1); self.pad.syn(); time.sleep(0.15)
+        self.pad.write(E.EV_KEY, b, 0); self.pad.write(E.EV_KEY, a, 0); self.pad.syn()
+        time.sleep(0.6)
+
+    def hat(self, axis, value, gap=0.35):
+        E = self.E
+        self.pad.write(E.EV_ABS, axis, value); self.pad.syn(); time.sleep(0.08)
+        self.pad.write(E.EV_ABS, axis, 0); self.pad.syn(); time.sleep(gap)
+
+    def stick(self, x, y, seconds):
+        E = self.E
+        self.pad.write(E.EV_ABS, E.ABS_X, int(x * 32767)); self.pad.write(E.EV_ABS, E.ABS_Y, int(y * 32767)); self.pad.syn()
+        time.sleep(seconds)
+        self.pad.write(E.EV_ABS, E.ABS_X, 0); self.pad.write(E.EV_ABS, E.ABS_Y, 0); self.pad.syn()
+        time.sleep(0.15)
+
+    def grab_state(self):
+        """'grabbed' when another reader (the broker) holds EVIOCGRAB, else 'free'."""
+        fd = os.open(self.pad_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            try:
+                fcntl.ioctl(fd, EVIOCGRAB, 1)
+            except OSError as exc:
+                if exc.errno == errno.EBUSY:
+                    return 'grabbed'
+                raise
+            fcntl.ioctl(fd, EVIOCGRAB, 0)
+            return 'free'
+        finally:
+            os.close(fd)
+
+    def controller_json(self):
+        try:
+            with open(f'/home/{KIOSK_USER}/.config/spawn-point/controller.json') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    # -- session -----------------------------------------------------------------
+    def wait_session(self):
+        def ready():
+            socks = glob.glob(f'{self.runtime}/hypr/*/.socket.sock')
+            wl = [p for p in glob.glob(f'{self.runtime}/wayland-*') if not p.endswith('.lock')]
+            return (socks, wl) if socks and wl else None
+        found = self.wait(ready, 300, 1)
+        if not found:
+            raise RuntimeError('kiosk Hyprland session did not appear within 300 s')
+        socks, wl = found
+        self.env['HYPRLAND_INSTANCE_SIGNATURE'] = os.path.basename(os.path.dirname(sorted(socks)[-1]))
+        self.env['WAYLAND_DISPLAY'] = os.path.basename(sorted(wl)[0])
+        self.log(f'session: {self.env}')
+        ok = self.wait(lambda: self.qs('isOpen')[0] in ('true', 'false'), 120, 1)
+        if not ok:
+            raise RuntimeError('overlay IPC (qs ipc call console isOpen) never answered')
+
+    def proc_start(self, name):
+        """Seconds since kernel boot at which the oldest process `name` of the kiosk user started."""
+        ticks = os.sysconf('SC_CLK_TCK')
+        best = None
+        for stat in glob.glob('/proc/[0-9]*/stat'):
+            try:
+                with open(stat) as f:
+                    data = f.read()
+                st = os.stat(os.path.dirname(stat))
+            except OSError:
+                continue
+            comm = data[data.index('(') + 1:data.rindex(')')]
+            if comm != name[:15] or st.st_uid != self.uid:
+                continue
+            start = int(data[data.rindex(')') + 2:].split()[19]) / ticks
+            best = start if best is None else min(best, start)
+        return round(best, 2) if best is not None else None
+
+    # -- 5.1 boot timing ---------------------------------------------------------
+    def boot_timing(self):
+        boot = self.summary['boot']
+        try:
+            p = subprocess.run(['systemctl', 'is-system-running', '--wait'], capture_output=True, text=True, timeout=240)
+            boot['system_state'] = p.stdout.strip()
+        except subprocess.TimeoutExpired:
+            boot['system_state'] = 'timeout'
+        for name, cmd in (('systemd-analyze.txt', ['systemd-analyze']),
+                          ('systemd-analyze-blame.txt', ['systemd-analyze', 'blame', '--no-pager']),
+                          ('systemd-analyze-critical-chain.txt', ['systemd-analyze', 'critical-chain', '--no-pager']),
+                          ('failed-units.txt', ['systemctl', '--failed', '--no-pager'])):
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            with open(os.path.join(self.out, name), 'w') as f:
+                f.write(p.stdout + p.stderr)
+            if name == 'systemd-analyze.txt':
+                boot['systemd_analyze'] = p.stdout.strip()
+        boot['hyprland_start_s'] = self.proc_start('Hyprland')
+        boot['spawn_process_start_s'] = self.proc_start('spawn-desktop')
+        boot['note'] = ('*_start_s are seconds since kernel start (from /proc/<pid>/stat); add the '
+                        'firmware + loader times from systemd_analyze for power-on to Spawn')
+        return 'pass', boot.get('systemd_analyze', '').splitlines()[0] if boot.get('systemd_analyze') else 'no output'
+
+    # -- scenarios ---------------------------------------------------------------
+    def sc_session(self):
+        clients = self.clients()
+        self.save_raw('clients-start.json', json.dumps(clients, indent=2))
+        spawn = [c for c in clients if c.get('class') in SPAWN_CLASSES]
+        if not spawn:
+            spawn_win = self.wait(lambda: [c for c in self.clients() if c.get('class') in SPAWN_CLASSES], 60, 2)
+            spawn = spawn_win or []
+        self.summary['environment']['spawn_window'] = spawn[0] if spawn else None
+        if spawn:
+            self.summary['boot']['spawn_window_seen_s'] = round(float(open('/proc/uptime').read().split()[0]), 2)
+        self.snap('session')
+        procs = subprocess.run(['pgrep', '-a', '-u', KIOSK_USER], capture_output=True, text=True).stdout
+        self.save_raw('kiosk-processes.txt', procs)
+        detail = f'Spawn window: {"fullscreen=" + str(spawn[0].get("fullscreen")) if spawn else "none (expected without WebGPU/GL)"}'
+        return 'pass', detail
+
+    def sc_menu(self):
+        if self.qs('isOpen')[0] == 'true':
+            self.qs('close')
+        state, err = self.qs('open')
+        if state != 'true':
+            return 'fail', f'open returned {state!r} {err.strip()[:200]}'
+        layer = self.wait(lambda: 'spawn-console' in self.layer_namespaces(), 10)
+        self.snap('menu-open')
+        page = self.qs('page')[0]
+        spawn = bool(self.summary['environment'].get('spawn_window'))
+        if not layer:
+            return 'fail', 'menu reports open but no spawn-console layer surface is mapped'
+        over = 'over the Spawn window' if spawn else 'over the session (no Spawn window on this GPU)'
+        return 'pass', f'spawn-console layer mapped {over}; page={page}'
+
+    def open_settings_page(self, name, index):
+        """Opens settings > name. Uses E's openPage IPC when the overlay has it,
+        else navigates main > settings with input commands, checking each step."""
+        state, _ = self.qs('openPage', name)
+        if state == 'true' and self.qs('page')[0] == name:
+            return 'openPage'
+        self.qs('close'); self.qs('open')
+        self.qs('input', 'down')          # main: return to game -> settings
+        self.qs('input', 'accept')
+        if self.qs('page')[0] != 'settings':
+            self.qs('close')
+            raise RuntimeError('could not reach the settings page')
+        for _ in range(index):
+            self.qs('input', 'down')
+        self.qs('input', 'accept')
+        return 'navigation'
+
+    def sc_settings(self):
+        rendered, missing = [], []
+        how = set()
+        for i, name in enumerate(SETTINGS_PAGES):
+            how.add(self.open_settings_page(name, i))
+            time.sleep(1.2)
+            page = self.qs('page')[0]
+            if page == name and 'spawn-console' in self.layer_namespaces():
+                rendered.append(name)
+                self.snap(f'settings-{name}')
+            else:
+                missing.append(f'{name} (got {page})')
+        self.qs('close')
+        detail = f'rendered {rendered} via {sorted(how)}' + (f'; failed {missing}' if missing else '')
+        return ('pass' if not missing else 'fail'), detail
+
+    def browser_clients(self):
+        return [c for c in self.clients() if c.get('class') == 'spawn-browser' or str(c.get('class', '')).lower().startswith(('chromium', 'chrome-'))]
+
+    def sc_signin_open(self):
+        url = f'http://127.0.0.1:{PAGE_PORT}/signin'
+        # The real path: Spawn hands outside links to xdg-open, which mimeapps.list
+        # routes to spawn-browser.
+        self.browser = self.spawn_user_bg(['xdg-open', url])
+        win = self.wait(self.browser_clients, 60, 1)
+        how = 'xdg-open'
+        if not win:
+            self.browser = self.spawn_user_bg(['spawn-browser', url])
+            win = self.wait(self.browser_clients, 60, 1)
+            how = 'spawn-browser (xdg-open did not route)'
+        if not win:
+            return 'fail', 'no browser window appeared'
+        # A gnome-keyring "choose password for new keyring" prompt over the pane is a
+        # product bug (Chromium's libsecret password store in an autologin session).
+        # Record it, then dismiss it so the rest of the plumbing can still be tested.
+        prompt = self.wait(lambda: [c for c in self.clients() if c.get('class') == 'gcr-prompter'], 10, 1)
+        if prompt:
+            self.keyring_prompt = prompt[0]
+            self.snap('keyring-prompt')
+            self.dispatch('hl.dsp.window.close({ window = "class:gcr-prompter" })')
+            self.wait(lambda: not [c for c in self.clients() if c.get('class') == 'gcr-prompter'], 10, 1)
+        loaded = self.wait(lambda: self.last_event('load'), 45, 1)
+        time.sleep(1.5)
+        win = self.browser_clients()
+        self.save_raw('clients-signin.json', json.dumps(self.clients(), indent=2))
+        ws = win[0].get('workspace', {}).get('name') if win else None
+        visible = self.special_visible()
+        self.pane = win[0] if win else None
+        self.snap('signin-pane')
+        if ws != 'special:signin':
+            return 'fail', f'browser window is on workspace {ws!r}, not special:signin'
+        if 'special:signin' not in visible:
+            return 'fail', f'special:signin is not shown on a monitor (visible: {visible})'
+        if not loaded:
+            return 'fail', f'pane shown on special:signin by {how}, but the local test page never loaded (requests: {self.requests[-5:]})'
+        return 'pass', f'opened by {how}; window on special:signin at {win[0].get("at")} size {win[0].get("size")}; local test page loaded'
+
+    def sc_keyring(self):
+        p = getattr(self, 'keyring_prompt', None)
+        if p:
+            return 'fail', (f'gnome-keyring prompt "{p.get("title") or "choose password for new keyring"}" '
+                            f'appeared on {p.get("workspace", {}).get("name")} when the sign-in browser started; '
+                            'dismissed by the agent to continue')
+        return 'pass', 'no keyring prompt appeared with the sign-in browser'
+
+    def sc_pad_ready(self):
+        path = self.make_pad()
+        if not path:
+            return 'fail', 'virtual gamepad event node not found'
+        state = self.wait(lambda: self.grab_state() == 'grabbed', 15, 0.5)
+        cfg = self.controller_json()
+        return ('pass' if state else 'fail'), f'{path}: broker grab {"held" if state else "not taken within 15 s"} (mouse mode {cfg})'
+
+    def sc_keyboard(self):
+        E = self.E
+        if not self.last_event('load'):
+            return 'skip', 'test page never loaded, nothing to type into'
+        before = (self.last_event('input') or {}).get('v', '')
+        # The page's field is focused: with the input method (PLAN 2.1) the
+        # keyboard opens by itself. Y would then toggle it closed, so only press
+        # Y when it is not already up.
+        auto = self.wait(lambda: 'spawn-keyboard' in self.layer_namespaces(), 3)
+        if not auto:
+            self.press(E.BTN_NORTH)             # Y in mouse mode: on-screen keyboard
+            shown = self.wait(lambda: 'spawn-keyboard' in self.layer_namespaces(), 6)
+            if not shown:
+                return 'fail', 'Y did not open the on-screen keyboard (no spawn-keyboard layer)'
+        how = 'opened by the input method on field focus' if auto else 'opened with Y'
+        # The keyboard opens on row 1 col 0 ("q"). Type q, w, e, space, then down to "d".
+        self.press(E.BTN_SOUTH)
+        self.hat(E.ABS_HAT0X, 1); self.press(E.BTN_SOUTH)
+        self.hat(E.ABS_HAT0X, 1); self.press(E.BTN_SOUTH)
+        self.press(E.BTN_WEST)                  # X: space
+        self.hat(E.ABS_HAT0Y, 1); self.press(E.BTN_SOUTH)
+        expected = 'qwe d'
+        got = self.wait(lambda: (self.last_event('input') or {}).get('v') == expected and expected, 8)
+        self.snap('keyboard-typed')
+        value = (self.last_event('input') or {}).get('v', '')
+        self.press(E.BTN_NORTH)                 # Y closes it again
+        closed = self.wait(lambda: 'spawn-keyboard' not in self.layer_namespaces(), 6)
+        if not got:
+            return 'fail', f'field holds {value!r} (before {before!r}), expected {expected!r}'
+        return 'pass', f'{how}; typed {expected!r} into the focused field; keyboard {"closed" if closed else "still open"} after Y'
+
+    def sc_mouse(self):
+        E = self.E
+        start = self.cursor()
+        if start is None:
+            return 'fail', 'hyprctl cursorpos unavailable'
+        self.stick(0.9, 0.0, 0.4)
+        moved = self.cursor()
+        self.stick(0.0, 0.9, 0.4)
+        moved2 = self.cursor()
+        dx = moved[0] - start[0]
+        dy = moved2[1] - moved[1]
+        if dx <= 5 or dy <= 5:
+            self.snap('mouse-no-motion')
+            return 'fail', f'pointer did not follow the stick: {start} -> {moved} -> {moved2}'
+        pane = self.pane or {}
+        target = None
+        if pane.get('at') and pane.get('size'):
+            (x, y), (w, h) = pane['at'], pane['size']
+            target = (x + w / 2, y + h * 0.75)  # the page's big button fills its lower half
+        clicked = None
+        if target:
+            for _ in range(60):
+                cx, cy = self.cursor()
+                ex, ey = target[0] - cx, target[1] - cy
+                if abs(ex) < 25 and abs(ey) < 25:
+                    break
+                mag = max(abs(ex), abs(ey))
+                k = min(1.0, 0.35 + mag / 900)
+                self.stick(k * ex / mag, k * ey / mag, min(0.25, 0.04 + mag / 3000))
+            self.press(E.BTN_SOUTH)             # A: left click
+            clicked = self.wait(lambda: self.last_event('click'), 5)
+        self.snap('mouse-click')
+        detail = f'stick moved pointer {start} -> {moved} -> {moved2}'
+        if not target:
+            return 'fail', detail + '; no pane geometry to aim a click at'
+        if not clicked:
+            return 'fail', detail + f'; A at {self.cursor()} did not click the test button'
+        return 'pass', detail + f'; A clicked the page button at {self.cursor()}'
+
+    def sc_l3r3(self):
+        E = self.E
+        before = self.grab_state()
+        self.chord(E.BTN_THUMBL, E.BTN_THUMBR)
+        toast = self.wait(lambda: 'spawn-toast' in self.layer_namespaces(), 3, 0.25)
+        released = self.wait(lambda: self.grab_state() == 'free', 5)
+        cfg = self.controller_json()
+        self.snap('l3r3-game-mode')
+        self.chord(E.BTN_THUMBL, E.BTN_THUMBR)
+        regrabbed = self.wait(lambda: self.grab_state() == 'grabbed', 5)
+        cfg2 = self.controller_json()
+        detail = (f'before={before}; after L3+R3 grab={"free" if released else "still grabbed"} '
+                  f'config={cfg} toast={"shown" if toast else "not seen"}; '
+                  f'second L3+R3 grab={"held" if regrabbed else "free"} config={cfg2}')
+        ok = before == 'grabbed' and released and regrabbed and cfg and cfg.get('mouse') is False
+        return ('pass' if ok else 'fail'), detail
+
+    def sc_signin_close(self):
+        if not self.browser_clients():
+            return 'skip', 'no sign-in pane open'
+        # What Settings > Google account > "close sign-in pane" runs.
+        self.as_user(['spawn-browser', '--close'], timeout=20)
+        gone = self.wait(lambda: not self.browser_clients(), 20)
+        hidden = self.wait(lambda: 'special:signin' not in self.special_visible(), 10)
+        self.snap('signin-closed')
+        if not gone:
+            return 'fail', 'browser window still mapped after spawn-browser --close'
+        if not hidden:
+            return 'fail', f'window closed but special:signin is still shown ({self.special_visible()})'
+        return 'pass', 'window closed and special:signin is no longer shown'
+
+    # -- main --------------------------------------------------------------------
+    def main(self):
+        self.log(f'agent v{VERSION} active; options {self.opts}')
+        self.summary['started_uptime_s'] = float(open('/proc/uptime').read().split()[0])
+        for tool in ('grim', 'hyprctl', 'qs', 'chromium', 'xdg-open', 'runuser'):
+            if not any(os.access(os.path.join(d, tool), os.X_OK) for d in ('/usr/bin', '/usr/local/bin')):
+                self.needed.add(tool)
+        try:
+            import evdev  # noqa: F401
+        except ImportError:
+            self.needed.add('python-evdev')
+        self.scenario('boot timing (5.1)', self.boot_timing)
+        try:
+            self.wait_session()
+        except RuntimeError as exc:
+            self.scenarios.append({'name': 'kiosk session', 'status': 'fail', 'detail': str(exc), 'shots': []})
+            return
+        self.start_page_server()
+        self.scenario('kiosk session up', self.sc_session)
+        self.scenario('menu opens over Spawn', self.sc_menu)
+        self.scenario('settings pages render', self.sc_settings)
+        self.scenario('sign-in pane appears (special:signin)', self.sc_signin_open)
+        self.scenario('no keyring prompt over the sign-in pane', self.sc_keyring)
+        if 'python-evdev' in self.needed:
+            for n in ('virtual gamepad', 'on-screen keyboard types into focused field',
+                      'virtual mouse moves and clicks', 'L3+R3 releases the controller'):
+                self.scenarios.append({'name': n, 'status': 'skip', 'detail': 'python-evdev missing', 'shots': []})
+        else:
+            self.scenario('virtual gamepad picked up by the broker', self.sc_pad_ready)
+            self.scenario('on-screen keyboard types into focused field', self.sc_keyboard)
+            self.scenario('virtual mouse moves and clicks', self.sc_mouse)
+            self.scenario('L3+R3 releases the controller', self.sc_l3r3)
+        self.scenario('sign-in pane goes away when its window closes', self.sc_signin_close)
+
+    def finish(self):
+        self.summary['packages_needed'] = sorted(self.needed)
+        self.summary['page_events'] = self.events[-50:]
+        self.summary['page_requests'] = self.requests[-50:]
+
+        self.summary['agent'] = 'finished'
+        self.summary['finished_uptime_s'] = float(open('/proc/uptime').read().split()[0])
+        self.write_json('summary.json', self.summary)
+        for name, cmd in (('journal-kiosk-user.txt', ['journalctl', '-b', f'_UID={self.uid}', '--no-pager', '-n', '400']),
+                          ('journal-agent.txt', ['journalctl', '-b', '-u', 'spawn-test-agent.service', '--no-pager'])):
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                self.save_raw(name, p.stdout)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.pad is not None:
+            self.pad.close()
+
+
+PAGE_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Spawn Point VM test page</title>
+<style>
+  html,body{margin:0;height:100%;background:#131314;color:#eee;font:20px sans-serif}
+  #top{height:45vh;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:12px}
+  input{font-size:28px;width:70%;padding:8px}
+  #btn{position:fixed;left:0;right:0;bottom:0;height:52vh;border:0;background:#1d96a0;color:#fff;font-size:34px}
+  #btn.hit{background:#ffd9a0;color:#000}
+</style></head>
+<body><div id="top"><div>Spawn Point VM test page (local, not Google)</div>
+<input id="field" autofocus placeholder="on-screen keyboard types here"></div>
+<button id="btn">virtual mouse: click here</button>
+<script>
+const send = (type, v) => fetch('/event?type=' + type + '&v=' + encodeURIComponent(v || '')).catch(() => {});
+const f = document.getElementById('field'), b = document.getElementById('btn');
+f.addEventListener('input', () => send('input', f.value));
+b.addEventListener('mousedown', e => e.preventDefault());  // keep keyboard focus in the field
+b.addEventListener('click', () => { b.classList.add('hit'); b.textContent = 'clicked'; send('click', '1'); });
+window.addEventListener('load', () => { f.focus(); send('load', document.hasFocus() ? 'focused' : 'unfocused'); });
+</script></body></html>
+"""
+
+
+def main():
+    opts, reason = gate()
+    if opts is None:
+        return inert(reason)
+    run = Run(opts)
+    try:
+        run.main()
+    finally:
+        run.finish()
+        run.log('done')
+        run.log_file.close()
+        subprocess.run(['sync'])
+        subprocess.run(['umount', MOUNT], timeout=60)
+        run.serial('SPAWN-TEST-DONE')
+    if opts.get('poweroff') == '1' and is_vm():
+        subprocess.run(['systemctl', 'poweroff', '--no-block'])
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

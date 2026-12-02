@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Spawn Point browser
+Exec=/usr/local/bin/spawn-browser %u
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
+NoDisplay=true

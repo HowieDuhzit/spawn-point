@@ -1,0 +1,15 @@
+# Started by the kiosk overlay ("check for updates") and spawn-update-check.timer.
+# Fetches Spawn's release feed (or the owner's pinned SPAWN_MANIFEST_URL in
+# /etc/spawn-point/update.conf) and stages a verified release in /opt/spawn.new;
+# fetches the signed Spawn Point channel and stages a verified bundle; counts
+# pending system updates. Status: /run/spawn-point/update.json.
+[Unit]
+Description=Spawn Point: check for updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/spawn-kiosk/spawn-update check
+PrivateTmp=yes
+TimeoutStartSec=2h

@@ -1,0 +1,11 @@
+# The weekly unattended run: check, then apply. Not startable by the kiosk user.
+[Unit]
+Description=Spawn Point: weekly update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/spawn-kiosk/spawn-update auto
+PrivateTmp=yes
+TimeoutStartSec=6h

@@ -1,0 +1,10 @@
+# Factory reset, started by the kiosk overlay (polkit: 10-spawn-lifecycle.rules).
+# %i is keep-wifi (keep Wi-Fi and the Spawn sign-in) or full. Stages the
+# installer's @factory root, rebuilds the boot files from it and reboots.
+[Unit]
+Description=Spawn Point factory reset (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/spawn-kiosk/factory-reset %i
+TimeoutStartSec=45min

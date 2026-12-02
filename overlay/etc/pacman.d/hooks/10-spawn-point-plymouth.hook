@@ -1,0 +1,15 @@
+# omarchy-settings rewrites /etc/plymouth/plymouthd.conf on every install and
+# upgrade. Point it back at the Spawn Point splash; the 10- prefix runs this
+# before the 90- initramfs hooks, so a rebuild picks up the right theme.
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = omarchy-settings
+Target = omarchy-settings-dev
+Target = plymouth
+
+[Action]
+Description = Keeping the Spawn Point boot splash...
+When = PostTransaction
+Exec = /bin/bash /usr/local/lib/spawn-kiosk/spawn-plymouth-theme

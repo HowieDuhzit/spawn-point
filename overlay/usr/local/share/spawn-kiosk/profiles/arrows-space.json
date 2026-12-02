@@ -1,0 +1,21 @@
+{
+  "id": "arrows-space",
+  "name": "Arrows + Space",
+  "match": null,
+  "mappings": {
+    "left_stick": {"keys": {"up": "up", "left": "left", "down": "down", "right": "right"}},
+    "dpad_up": "up",
+    "dpad_down": "down",
+    "dpad_left": "left",
+    "dpad_right": "right",
+    "a": "space",
+    "b": "x",
+    "x": "z",
+    "y": "c",
+    "lb": "leftshift",
+    "rb": "leftctrl",
+    "rt": {"mouse": "left"},
+    "start": "enter",
+    "select": "esc"
+  }
+}

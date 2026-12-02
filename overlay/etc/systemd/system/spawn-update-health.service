@@ -1,0 +1,16 @@
+# After a system update, the next boot must reach the Spawn session (the kiosk
+# user's active local session with spawn-app.service running) within
+# HEALTH_TIMEOUT_MINUTES, or the system is rolled back to the pre-update
+# snapper snapshot, once. Armed by the update; does nothing otherwise.
+[Unit]
+Description=Spawn Point: verify the console starts after an update
+ConditionPathExists=/var/lib/spawn-point/update/health-pending.json
+After=display-manager.service systemd-user-sessions.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/spawn-kiosk/spawn-update health
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

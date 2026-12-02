@@ -1,0 +1,31 @@
+[Unit]
+Description=Spawn Point OpenCode default-model hardware review
+ConditionPathExists=!/var/lib/spawn-point/hardware/complete
+Requires=spawn-hardware-profile.service
+After=spawn-hardware-profile.service network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=spawn-tuner
+Group=spawn-tuner
+Environment=HOME=/var/lib/spawn-point/hardware/ai
+Environment=XDG_CONFIG_HOME=/var/lib/spawn-point/hardware/ai/.config
+Environment=XDG_DATA_HOME=/var/lib/spawn-point/hardware/ai/.local/share
+Environment=XDG_CACHE_HOME=/var/lib/spawn-point/hardware/ai/.cache
+Environment=OPENCODE_CONFIG=/usr/local/share/spawn-kiosk/hardware/opencode.json
+WorkingDirectory=/usr/local/share/spawn-kiosk/hardware
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-hardware review
+TimeoutStartSec=270
+UMask=0077
+Nice=10
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/spawn-point/hardware/ai
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=

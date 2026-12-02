@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The kiosk's only browser: a locked-down Chromium app window for Google
+# sign-in, shown by the compositor as a modal pane over Spawn (special:signin).
+#   spawn-browser URL       open a web page (Spawn page URLs go to the app)
+#   spawn-browser --close   close every browser window
+#   spawn-browser --forget  close it and erase its profile (signs out of Google)
+# Chromium runs under bubblewrap with the kiosk policy directory bound over
+# /etc/chromium/policies, so the policy binds this browser only, never the
+# admin account's Chromium. Chromium's own sandbox stays on.
+set -euo pipefail
+lib="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../share/spawn-kiosk/browser/spawn_links.py"
+profile="${XDG_DATA_HOME:-$HOME/.local/share}/spawn-browser"
+# GPU: the same WebGPU switches the Spawn app adds to its own Chromium
+# (WEBGPU_CHROMIUM_SWITCHES in its main.js). On Wayland Spawn adds no Vulkan
+# switches, so neither does this. Hardware acceleration stays on.
+# Spawn pages always open in the app (spawn_links routes them there), so this
+# pane only shows Google sign-in and other outside pages. --enable-unsafe-webgpu
+# is left out: it adds nothing here and Chromium flags it with an
+# "unsupported command-line flag" bar (seen in the VM harness).
+chromium_flags=(--ignore-gpu-blocklist --disable-domain-blocking-for-3d-apis)
+# >>> Extra Chromium flags go here (one array, shared shape with spawn-launch). <<<
+# 2.1 input method (agent G): Wayland IME over text-input-v3.
+extra_chromium_flags=(--enable-wayland-ime --wayland-text-input-version=3)
+close() {
+  pkill -TERM -f -- "--user-data-dir=$profile" || true
+  for _ in {1..50}; do
+    pgrep -f -- "--user-data-dir=$profile" >/dev/null || return 0
+    sleep 0.1
+  done
+  pkill -KILL -f -- "--user-data-dir=$profile" || true
+}
+case ${1:-} in
+  --close) close ;;
+  --forget) close; rm -rf -- "$profile" ;;
+  http://*|https://*|HTTP://*|HTTPS://*)
+    exec /usr/bin/python3 -I "$lib" browse "$1" "${chromium_flags[@]}" "${extra_chromium_flags[@]}" ;;
+  *) echo "spawn-browser: only http(s) URLs" >&2; exit 2 ;;
+esac

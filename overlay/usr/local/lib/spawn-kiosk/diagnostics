@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Spawn Point diagnostics bundle. Runs as root from spawn-diagnostics.service.
+
+Writes /var/lib/spawn-point/diagnostics/<UTC timestamp>.tar.zst (root:spawn
+0640, so the kiosk account can read it), keeps the newest five, copies it to
+a USB stick when one is present, and reports progress in
+/run/spawn-point/diagnostics.json: {state, path, usb, summary, error, time}.
+
+Secrets never enter the bundle on purpose: no NetworkManager connection files,
+no `nmcli -s`, nothing from the browser or Spawn profiles. Everything that is
+collected still passes through redact() (PSKs, passwords, tokens, cookies,
+bearer headers, JWTs, keys, e-mail addresses, MAC addresses), and a file that
+still looks secret afterwards is withheld whole.
+
+USB: an already-mounted removable USB filesystem is used as is. Otherwise, if
+exactly one unmounted removable USB partition holds vfat or exfat, it is
+mounted nosuid,nodev,noexec inside this unit's private mount namespace, one
+file is written under spawn-point-diagnostics/, and it is synced and unmounted.
+Nothing else is ever mounted, and nothing is formatted or repaired.
+
+External commands go through run(), the single seam tests/system_test.py
+replaces (fail closed); filesystem roots are module globals for the same reason.
+"""
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+ROOT = pathlib.Path('/')
+OUT_DIR = pathlib.Path('/var/lib/spawn-point/diagnostics')
+STATUS = pathlib.Path('/run/spawn-point/diagnostics.json')
+USB_MOUNT = pathlib.Path('/run/spawn-point/usb')
+KIOSK_USER = 'spawn'
+KEEP = 5
+REDACT_MACS = True
+MAX_FILE = 256 * 1024
+MAX_COMMAND = 4 * 1024 * 1024
+USB_FILESYSTEMS = {'vfat', 'exfat'}
+
+
+def run(argv, timeout=60):
+    """The only path to an external command. Tests swap this out."""
+    try:
+        result = subprocess.run(argv, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, f'[{argv[0]}: {error}]\n'
+    out = result.stdout[:MAX_COMMAND].decode('utf-8', 'replace')
+    err = result.stderr[:65536].decode('utf-8', 'replace')
+    return result.returncode, out + (f'\n[stderr]\n{err}' if err.strip() else '')
+
+
+# --- Redaction ---------------------------------------------------------------
+
+SECRET_WORDS = (r'psk|passw(?:or)?d|passphrase|secret|token|cookie|api[_-]?key|authorization|'
+                r'credential|private[_-]?key|session[_-]?(?:id|key)|wep[_-]?key\d*|bearer')
+VALUE = r'''("[^"\n]*"|'[^'\n]*'|[^\s,;&}\]]+)'''
+RULES = [  # (pattern, replacement); None means keep_quotes()
+    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----', re.S),
+     '<redacted-private-key>'),
+    (re.compile(r'(?i)\b((?:set-)?cookie)(\s*["\']?\s*[:=])[^\n]*'), r'\1\2 <redacted>'),
+    (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}'), r'\1 <redacted>'),
+    (re.compile(r'eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}'), '<redacted-jwt>'),
+    (re.compile(r'\bya29\.[A-Za-z0-9._-]+'), '<redacted>'),
+    (re.compile(r'\b1//[A-Za-z0-9_-]{20,}'), '<redacted>'),
+    # nmcli syntax: wifi-sec.psk "value", 802-1x.password value
+    (re.compile(r'(?i)\b((?:wifi-sec|802-11-wireless-security|802-1x)\.[\w-]+)(\s+)' + VALUE), None),
+    # --password value, --token=value
+    (re.compile(r'(?i)(--?[\w-]*(?:' + SECRET_WORDS + r')[\w-]*)(\s+|=)' + VALUE), None),
+    # key=value, key: value, "key": "value" (JSON, INI, journal text, URLs)
+    (re.compile(r'(?i)([\w.-]*(?:' + SECRET_WORDS + r')[\w.-]*)(\s*["\']?\s*[:=]\s*)' + VALUE), None),
+    (re.compile(r'(?i)([?&][\w-]*(?:code|key|sig|signature|auth)[\w-]*=)[^&\s"\']+'), r'\1<redacted>'),
+    (re.compile(r'\b[0-9a-fA-F]{64}\b'), '<redacted-hex>'),
+    (re.compile(r'[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+'), '<email>'),
+]
+MAC = re.compile(r'\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b')
+# Shapes that must never survive redaction; a file that still has one is withheld.
+CANARIES = re.compile(r'eyJ[A-Za-z0-9_-]{10,}\.|\bya29\.|-----BEGIN [A-Z ]*PRIVATE KEY|\b[0-9a-fA-F]{64}\b')
+
+
+def keep_quotes(match):
+    """key + separator kept; the value replaced, inside its quotes if it had any."""
+    value = match.group(3)
+    quote = value[0] if value[:1] in ('"', "'") else ''
+    return f'{match.group(1)}{match.group(2)}{quote}<redacted>{quote}'
+
+
+def redact(text):
+    for pattern, replacement in RULES:
+        text = pattern.sub(replacement or keep_quotes, text)
+    if REDACT_MACS:
+        text = MAC.sub('xx:xx:xx:xx:xx:xx', text)
+    return text
+
+
+def clean(text):
+    """Redacted text, or a placeholder if anything secret-shaped is left."""
+    text = redact(text)
+    if CANARIES.search(text) or redact(text) != text:
+        return '[withheld: still looked secret after redaction]\n'
+    return text
+
+
+# --- Collection --------------------------------------------------------------
+
+def path(*parts):
+    return ROOT.joinpath(*[p.lstrip('/') for p in parts])
+
+
+def read_root_file(*parts, limit=MAX_FILE):
+    """A root-owned system file (not under a user's control)."""
+    try:
+        with open(path(*parts), 'rb') as handle:
+            data = handle.read(limit + 1)
+    except OSError as error:
+        return f'[unavailable: {error.strerror}]\n'
+    suffix = '\n[truncated]\n' if len(data) > limit else ''
+    return data[:limit].decode('utf-8', 'replace') + suffix
+
+
+def kiosk_files():
+    """{name: text} for *.json and monitor.lua in ~spawn/.config/spawn-point.
+
+    The directory belongs to the unprivileged kiosk account, and this runs as
+    root: walk it with O_NOFOLLOW, and read only regular, singly-linked files
+    owned by that account, so a planted symlink or hard link reads nothing.
+    """
+    found = {}
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds = []
+    try:
+        fd = os.open(path('home'), flags | os.O_DIRECTORY)
+        fds.append(fd)
+        for part in (KIOSK_USER, '.config', 'spawn-point'):
+            fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+            fds.append(fd)
+        owner = os.fstat(fds[1]).st_uid
+        for name in sorted(os.listdir(fd)):
+            if not (name.endswith('.json') or name == 'monitor.lua') or len(found) >= 32:
+                continue
+            try:
+                handle = os.open(name, flags | os.O_NONBLOCK, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(handle)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1 \
+                        or info.st_size > MAX_FILE:
+                    continue
+                found[name] = os.read(handle, MAX_FILE).decode('utf-8', 'replace')
+            finally:
+                os.close(handle)
+    except OSError:
+        pass
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return found
+
+
+def spawn_version():
+    text = read_root_file('opt/spawn/spawn-desktop.desktop')
+    match = re.search(r'^X-AppImage-Version=([\w.+-]+)$', text, re.M)
+    return match.group(1) if match else 'unknown'
+
+
+def command(*argvs):
+    parts = []
+    for argv in argvs:
+        code, out = run(list(argv))
+        parts.append(f'$ {" ".join(argv)}  (exit {code})\n{out}\n')
+    return ''.join(parts)
+
+
+def wake_sources():
+    lines = [read_root_file('proc/acpi/wakeup'), '\n# USB devices: power/wakeup\n']
+    usb = path('sys/bus/usb/devices')
+    try:
+        devices = sorted(usb.iterdir())
+    except OSError:
+        devices = []
+    for device in devices:
+        wake = device / 'power/wakeup'
+        if wake.is_file():
+            product = (device / 'product').read_text().strip() if (device / 'product').is_file() else ''
+            lines.append(f'{device.name}\t{wake.read_text().strip()}\t{product}\n')
+    lines.append('\n# /sys/power/mem_sleep\n' + read_root_file('sys/power/mem_sleep'))
+    return ''.join(lines)
+
+
+def collect():
+    """{bundle member name: raw text}. Commands are read-only queries."""
+    journal = ('journalctl', '--no-pager', '-o', 'short-iso', '-p', 'warning', '-n', '20000')
+    files = {
+        'journal-current-boot.txt': command(journal + ('-b', '0')),
+        'journal-previous-boot.txt': command(journal + ('-b', '-1')),
+        'spawn-kiosk-setup.log': read_root_file('var/log/spawn-kiosk-setup.log', limit=2 * 1024 * 1024),
+        'hardware.txt': command(('lspci', '-nnk'), ('lsusb',), ('lsusb', '-t')),
+        'gpu.txt': command(('lspci', '-nnk', '-d', '::0300'), ('lspci', '-nnk', '-d', '::0302'),
+                           ('lspci', '-nnk', '-d', '::0380'),
+                           ('nvidia-smi', '--query-gpu=name,driver_version,pstate,temperature.gpu',
+                            '--format=csv')) + read_root_file('proc/driver/nvidia/version'),
+        'versions.txt': f'spawn {spawn_version()}\n' + command(
+            ('Hyprland', '--version'), ('uname', '-a'),
+            ('pacman', '-Q', 'hyprland', 'quickshell', 'linux', 'mesa', 'nvidia-utils',
+             'nvidia-open-dkms', 'networkmanager', 'bluez', 'python-evdev')),
+        # No -s/--show-secrets, no connection files: names, types and states only.
+        'network.txt': command(('nmcli', '-t', 'general', 'status'),
+                               ('nmcli', '-t', '-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device', 'status'),
+                               ('nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,ACTIVE', 'connection', 'show'),
+                               ('ip', '-brief', 'address')),
+        'system.txt': command(('systemctl', '--failed', '--no-pager'),
+                              ('loginctl', 'list-sessions', '--no-pager'),
+                              ('lsblk', '-o', 'NAME,SIZE,TYPE,FSTYPE,RM,TRAN,MOUNTPOINTS')),
+        'wake.txt': wake_sources(),
+    }
+    for name, text in kiosk_files().items():
+        files[f'kiosk-settings/{name}'] = text
+    return files
+
+
+def summary(files):
+    """A short, secret-free line for the overlay (QR code when there is no USB stick)."""
+    def count(name):
+        text = files.get(name, '')
+        return sum(1 for line in text.splitlines() if re.match(r'\d{4}-\d\d-\d\dT', line))
+    hypr = re.search(r'Hyprland (\d+\.\d+\.\d+)', files.get('versions.txt', ''))
+    gpu = re.findall(r'(?:VGA|3D|Display)[^:]*: ([^\[\n]+)', files.get('gpu.txt', ''))
+    return clean('Spawn Point diag: spawn %s, hyprland %s, gpu %s, warnings this boot %d, previous %d'
+                 % (spawn_version(), hypr.group(1) if hypr else '?',
+                    (gpu[0].strip() if gpu else '?')[:60],
+                    count('journal-current-boot.txt'), count('journal-previous-boot.txt'))).strip()
+
+
+# --- Output ------------------------------------------------------------------
+
+def write_status(**fields):
+    fields.setdefault('time', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+    STATUS.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATUS.parent, 0o755)
+    tmp = STATUS.with_name('.diagnostics.json.tmp')
+    tmp.write_text(json.dumps(fields) + '\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def kiosk_gid():
+    try:
+        import grp
+        return grp.getgrnam(KIOSK_USER).gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+def build(files, stamp):
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    gid = kiosk_gid()
+    if os.geteuid() == 0 and gid is not None:
+        os.chown(OUT_DIR, 0, gid)
+        os.chmod(OUT_DIR, 0o750)
+    target = OUT_DIR / f'{stamp}.tar.zst'
+    tmp = OUT_DIR / f'.{stamp}.tar.zst.tmp'
+    cleaned = {name: clean(text) for name, text in files.items()}
+    withheld = sorted(n for n, t in cleaned.items() if t.startswith('[withheld'))
+    cleaned['MANIFEST.txt'] = ('Spawn Point diagnostics %s\nfiles: %s\nwithheld: %s\n'
+                               % (stamp, ', '.join(sorted(cleaned)), ', '.join(withheld) or 'none'))
+    with tarfile.open(tmp, 'w:zst') as bundle:
+        for name in sorted(cleaned):
+            data = cleaned[name].encode()
+            info = tarfile.TarInfo(f'spawn-diagnostics-{stamp}/{name}')
+            info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
+            bundle.addfile(info, io.BytesIO(data))
+    if os.geteuid() == 0 and gid is not None:
+        os.chown(tmp, 0, gid)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, target)
+    old = sorted(p for p in OUT_DIR.glob('*.tar.zst') if p.is_file())
+    for stale in old[:-KEEP]:
+        stale.unlink(missing_ok=True)
+    return target
+
+
+def usb_block(device, need_removable):
+    """True if /sys puts this block device on USB (and, if asked, its disk is removable)."""
+    if not re.fullmatch(r'[a-z0-9]+', device):
+        return False
+    real = pathlib.Path(os.path.realpath(path('sys/class/block', device)))
+    if '/usb' not in str(real):
+        return False
+    if not need_removable:
+        return True
+    disk = real.parent if (real / 'partition').exists() else real
+    try:
+        return (disk / 'removable').read_text().strip() == '1'
+    except OSError:
+        return False
+
+
+def mounted_usb():
+    """Mount point of an already-mounted, writable, removable USB filesystem."""
+    text = read_root_file('proc/self/mountinfo')
+    for line in text.splitlines():
+        left, _, right = line.partition(' - ')
+        fields, tail = left.split(), right.split()
+        if len(fields) < 6 or len(tail) < 2:
+            continue
+        mount_point = fields[4].replace('\\040', ' ')
+        options, fstype, source = fields[5], tail[0], tail[1]
+        if not source.startswith('/dev/') or 'rw' not in options.split(','):
+            continue
+        if not mount_point.startswith(('/run/media/', '/media/', '/mnt/')):
+            continue
+        if fstype in USB_FILESYSTEMS | {'ext4', 'btrfs', 'ntfs3', 'ntfs'} and usb_block(os.path.basename(source), False):
+            return mount_point
+    return None
+
+
+def unmounted_usb():
+    """The device path of the single unmounted vfat/exfat USB partition, if exactly one."""
+    code, out = run(['lsblk', '-J', '-p', '-o', 'NAME,TYPE,FSTYPE,RM,HOTPLUG,TRAN,MOUNTPOINTS'])
+    if code != 0:
+        return None
+    try:
+        devices = json.loads(out.split('\n[stderr]')[0]).get('blockdevices', [])
+    except ValueError:
+        return None
+    found = []
+    def mounted(node):
+        return any(node.get('mountpoints') or []) or any(mounted(c) for c in node.get('children') or [])
+    for disk in devices:
+        # Skip a whole disk if any part of it is in use (an installed system's ESP).
+        if disk.get('type') != 'disk' or disk.get('tran') != 'usb' or mounted(disk):
+            continue
+        for node in [disk] + list(disk.get('children') or []):
+            if node.get('fstype') in USB_FILESYSTEMS and (node.get('rm') or node.get('hotplug')):
+                found.append(node.get('name'))
+    if len(found) != 1 or not re.fullmatch(r'/dev/[a-z0-9]+', found[0] or ''):
+        return None
+    return found[0] if usb_block(os.path.basename(found[0]), True) else None
+
+
+def copy_to_usb(bundle):
+    """Path of the copy on a USB stick, or None. Never raises."""
+    try:
+        mount_point = mounted_usb()
+        temporary = False
+        if mount_point is None:
+            device = unmounted_usb()
+            if device is None:
+                return None
+            USB_MOUNT.mkdir(parents=True, exist_ok=True)
+            code, _ = run(['mount', '-o', 'nosuid,nodev,noexec,noatime', '--', device, str(USB_MOUNT)])
+            if code != 0:
+                return None
+            where, label, temporary = USB_MOUNT, device + ':', True
+        else:
+            where, label = path(mount_point), mount_point
+        try:
+            folder = where / 'spawn-point-diagnostics'
+            folder.mkdir(exist_ok=True)
+            copy = folder / bundle.name
+            shutil.copyfile(bundle, copy)
+            with open(copy, 'rb') as handle:
+                os.fsync(handle.fileno())
+            run(['sync', '-f', str(copy)])
+            return f'{label}/spawn-point-diagnostics/{bundle.name}'
+        finally:
+            if temporary:
+                run(['umount', str(USB_MOUNT)])
+    except OSError:
+        return None
+
+
+def main():
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    write_status(state='running', path=None, usb=None)
+    try:
+        files = collect()
+        bundle = build(files, stamp)
+        write_status(state='running', path=str(bundle), usb=None)
+        usb = copy_to_usb(bundle)
+        write_status(state='done', path=str(bundle), usb=usb, summary=summary(files))
+        return 0
+    except Exception as error:  # report, never leave the overlay waiting
+        write_status(state='error', path=None, usb=None, error=type(error).__name__)
+        raise
+
+
+if __name__ == '__main__':
+    sys.exit(main())

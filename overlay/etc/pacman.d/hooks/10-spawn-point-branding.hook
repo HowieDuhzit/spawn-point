@@ -1,0 +1,16 @@
+# omarchy-settings rewrites /etc/os-release from its etc-overrides and ships the
+# limine.conf template on every install and upgrade. Reapply the Spawn Point
+# names and the boot menu timeout afterwards (see spawn-branding).
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = omarchy-settings
+Target = omarchy-settings-dev
+Target = limine
+Target = limine-mkinitcpio-hook
+
+[Action]
+Description = Keeping the Spawn Point system name and boot menu...
+When = PostTransaction
+Exec = /bin/bash /usr/local/lib/spawn-kiosk/spawn-branding

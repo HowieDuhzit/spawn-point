@@ -1,0 +1,15 @@
+[Unit]
+Description=Spawn Point validate and apply hardware profile
+ConditionPathExists=!/var/lib/spawn-point/hardware/complete
+Wants=spawn-hardware-review.service
+After=spawn-hardware-review.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-hardware apply
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/spawn-point/hardware
+NoNewPrivileges=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

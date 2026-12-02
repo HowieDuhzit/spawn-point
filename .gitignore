@@ -1,0 +1,21 @@
+upstream/
+sources/
+vendor/
+logs/
+output/
+tests/.menu-fixture/
+__pycache__/
+tests/tools/
+tests/iso-root/
+tests/.cores/
+tests/kiosk-vm/work/
+# Local research, third-party pages and VM workspaces (large, machine-specific, may hold keys)
+research/
+spawn-download.html
+vm-desktop-spawn7/
+vm-desktop-test/
+vm-iso-boot-check/
+*.qcow2
+id_ed25519*
+*.key
+.cache/

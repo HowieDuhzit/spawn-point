@@ -1,0 +1,58 @@
+#!/bin/bash
+# Spawn Point system identity and boot menu, reapplied after omarchy-settings
+# rewrites them. Idempotent; runs as root on the target (installer chroot,
+# target.d/20-branding.sh and the 10-spawn-point-branding pacman hook).
+#
+#   /etc/os-release   NAME/PRETTY_NAME say Spawn Point; ID=omarchy, ID_LIKE=arch
+#                     and the version fields stay, so Arch and Omarchy tooling
+#                     keeps working.
+#   limine.conf       the menu branding and timeout, in Omarchy's template (which
+#                     omarchy-refresh-limine copies) and in the live ESP copy.
+#                     The entry name itself comes from TARGET_OS_NAME in
+#                     /etc/limine-entry-tool.d/zz-spawn-point.conf.
+set -euo pipefail
+root=${SPAWN_BRANDING_ROOT:-}
+# Without a root prefix this edits the running system: only as root there.
+[[ -n $root || $EUID == 0 ]] || { echo 'spawn-branding: run as root' >&2; exit 1; }
+NAME='Spawn Point'
+PRETTY='Spawn Point (powered by Omarchy)'
+BRANDING='Spawn Point (powered by Omarchy)'
+# Limine has no "hold a key at timeout 0": 0 skips the menu outright. A short
+# window with quiet: yes boots straight through unless a key is down (held from
+# power-on, or pressed in the window), which reveals the menu.
+TIMEOUT='0.3'
+
+osr=$root/etc/os-release
+if [[ -L $osr || ! -e $osr ]]; then
+  # A symlink (to /usr/lib/os-release) must not be edited through.
+  text=$(cat "$osr" 2>/dev/null || cat "$root/usr/lib/os-release" 2>/dev/null || printf 'ID=arch\n')
+  rm -f "$osr"
+  printf '%s\n' "$text" >"$osr"
+fi
+for key in NAME PRETTY_NAME; do
+  value=$NAME; [[ $key == PRETTY_NAME ]] && value=$PRETTY
+  if grep -q "^$key=" "$osr"; then
+    sed -i "s|^$key=.*|$key=\"$value\"|" "$osr"
+  else
+    printf '%s="%s"\n' "$key" "$value" >>"$osr"
+  fi
+done
+grep -q '^ID=' "$osr" || printf 'ID=arch\n' >>"$osr"
+chmod 0644 "$osr"
+
+brand_limine() {
+  local conf=$1
+  [[ -f $conf ]] || return 0
+  sed -i -E \
+    -e "s|^([[:space:]]*)timeout:.*|\\1timeout: $TIMEOUT|" \
+    -e "s|^([[:space:]]*)interface_branding:.*|\\1interface_branding: $BRANDING|" \
+    -e 's|^(/\+?)Omarchy[[:space:]]*$|\1Spawn Point|' \
+    "$conf"
+  grep -q '^timeout:' "$conf" || sed -i "1i timeout: $TIMEOUT" "$conf"
+  grep -q '^quiet:' "$conf" || sed -i '1a quiet: yes' "$conf"
+}
+for template in "$root"/usr/share/omarchy/default/limine/limine.conf "$root"/usr/share/omarchy/install/assets/limine/limine.conf; do
+  brand_limine "$template"
+done
+esp=$(sed -n -E 's/^[[:space:]]*ESP_PATH=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$root/etc/default/limine" 2>/dev/null | tail -n1)
+brand_limine "$root${esp:-/boot}/limine.conf"

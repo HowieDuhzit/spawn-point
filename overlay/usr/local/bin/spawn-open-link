@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# spawn:// links (the sign-in hand-back) and Spawn page URLs
+# (https://www.spawn.co/...) go to the running Spawn app, never a browser.
+# Validation, conversion and the warm/cold hand-off live in spawn_links.py:
+# a running app gets the link through a forwarding second instance; otherwise
+# it is left in $XDG_RUNTIME_DIR/spawn-point/pending-url and spawn-app.service
+# is started, so no unmanaged copy of Spawn ever runs. Exit 2: rejected link.
+set -euo pipefail
+lib="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../share/spawn-kiosk/browser/spawn_links.py"
+[[ $# == 1 ]] || { echo "usage: spawn-open-link URL" >&2; exit 2; }
+exec /usr/bin/python3 -I "$lib" open "$1"

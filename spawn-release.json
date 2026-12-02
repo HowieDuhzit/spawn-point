@@ -1,0 +1,8 @@
+{
+  "url": "https://spawnfile.io/desktop/releases/Spawn-0.7.122.AppImage",
+  "version": "0.7.122",
+  "sha256": "cbbe324c3f44f2f8c08c62b3b2bdabf1aca3a5547975d98c11f02de28aed9559",
+  "observed_at": "2026-12-01",
+  "provenance": "Official latest-linux.yml; candidate SHA512 and native packaging inspected",
+  "sha512_base64": "EQuXGJhyrjwqm3lHWsVLyAgp8la7wvTyqPDUd24vUFm+/TcZRqhCtx3v3tlfrh+58qsvfO7RgVU3K+8MzHoCTQ=="
+}

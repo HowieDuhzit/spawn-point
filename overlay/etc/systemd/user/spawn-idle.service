@@ -1,0 +1,11 @@
+[Unit]
+Description=Spawn Point idle blanking and suspend
+# Pulled in with the overlay, after spawn-kiosk-start imports the Wayland session.
+After=spawn-console.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/qs --no-duplicate -p /usr/local/lib/spawn-kiosk/spawn-power-idle.qml
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=spawn-console.service

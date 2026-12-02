@@ -1,0 +1,13 @@
+[Unit]
+Description=Spawn Point hardware inventory
+ConditionPathExists=!/var/lib/spawn-point/hardware/complete
+After=power-profiles-daemon.service systemd-modules-load.service
+Wants=power-profiles-daemon.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-hardware collect
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/spawn-point/hardware
+NoNewPrivileges=yes
+PrivateTmp=yes

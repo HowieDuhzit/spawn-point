@@ -1,0 +1,96 @@
+# Over-the-air updates (Settings → Updates)
+
+A console pulls three kinds of update. All three show on one menu page.
+
+| What | Where from | How it's trusted | How it's applied |
+|---|---|---|---|
+| **Spawn** (the app) | Spawn's own feed, `https://spawnfile.io/desktop/releases/latest-linux.yml` | the feed's SHA-512 for the AppImage, served from the feed's own https host | atomic swap of `/opt/spawn`, Spawn restarts, reverted if it doesn't stay running |
+| **Spawn Point** (menu, broker, scripts, units, configs) | this project's GitHub releases | minisign signature by the release key baked into the console | files installed under one snapper pre-snapshot; boot-health rollback |
+| **System** (Omarchy and Arch packages) | the configured pacman repos | pacman's package signatures | `pacman -Syu` under the same pre-snapshot; boot-health rollback |
+
+## On the console
+
+**Settings → Updates** shows:
+- the installed and available versions of Spawn and Spawn Point;
+- the number of pending system packages;
+- **check for updates** and **install updates**;
+- **restart to finish**, after an update that needs a reboot. It arms first and needs a second press.
+
+A toast says "updates are ready" when the background check finds something. About shows the Spawn Point version.
+
+**Background behaviour:**
+- `spawn-update-check.timer` checks 10 minutes after boot and every 6 hours after that. It downloads, verifies and stages what it finds, but installs nothing.
+- `spawn-update-auto.timer` installs on Sunday at 04:00, with up to an hour of random delay.
+
+**Install order** (`spawn-update apply`):
+1. A staged Spawn is swapped in and restarted.
+2. Then one snapper pre-snapshot is taken, and the boot-health marker is armed with both the package set and the Spawn Point version.
+3. The Spawn Point files land.
+4. `pacman -Syu` runs.
+
+If the next boot doesn't reach a running Spawn session, the console restores the snapshot once and holds that Spawn Point release and that package set. A newer release, or newer packages, are tried normally. See D1-lifecycle.md for the rollback mechanism.
+
+## Overrides in `/etc/spawn-point/update.conf` (optional, root-owned)
+
+```
+SPAWN_MANIFEST_URL="https://…/spawn-release.json"   # pin Spawn to your own manifest instead of the feed
+SPAWN_FEED_URL=                                     # empty: never update Spawn
+POINT_FEED_URL="https://…/spawn-point-ota.json"     # another Spawn Point channel
+POINT_UPDATES=no                                    # never update Spawn Point
+SYSTEM_UPDATES=no                                   # never run pacman
+AUTO_APPLY_SPAWN=no                                 # Sunday run stages Spawn but leaves installing to the menu
+```
+
+## Publishing a Spawn Point release
+
+The first time:
+- `scripts/make-ota.py keygen` writes the secret key to `~/.config/spawn-point/ota.key` (mode 0600, outside the project) and the public key to `ota/minisign.pub`.
+- `scripts/make-ota.py channel OWNER/REPO` writes `ota/channel.conf`.
+
+Both files are baked into the next ISO build, and into every bundle.
+
+Each release:
+```
+echo 1.0.1 > VERSION
+./build-spawn-iso.sh --validate
+scripts/make-ota.py build --repo OWNER/REPO
+gh release create v1.0.1 output/ota/* --repo OWNER/REPO --title "Spawn Point 1.0.1"
+```
+
+Consoles fetch `releases/latest/download/spawn-point-ota.json` and its `.minisig`, and verify the signature with `minisign -V`. They take only a version newer than the one installed, so a replayed older release is ignored. Next they download the bundle the manifest names (pinned to its `v<version>` release), check its SHA-256, and validate the bundle:
+- every entry is a plain file or directory;
+- every path is under the allowed prefixes;
+- no file is setuid and no file is group/other-writable;
+- each file matches its hash in `release.json`.
+
+Files the previous release had and this one doesn't are removed. `ota/post-install.sh`, if it exists, ships in the bundle and runs as root after the files land. It must be idempotent.
+
+The CI workflow does the build-and-publish on a `v<VERSION>` tag, given the `SPAWN_OTA_KEY` secret.
+
+**Key handling:**
+- Back up `ota.key` offline. Losing it means existing consoles can only be updated by reflashing.
+- Leaking it lets anyone push code that runs as root on every console. Never commit it, and never put it in the vault.
+- To rotate, ship the new `ota/minisign.pub` in a release signed by the old key.
+
+## Not covered over the air
+
+These only change with a reflash:
+- the installer;
+- the boot splash;
+- `configure-target.sh` and the `target.d` install snippets, which run once at install. Use `post-install.sh` for migrations.
+
+Overlay files must stay under `POINT_PREFIXES` in `spawn-update`. The build refuses an overlay file outside them.
+
+## Verified, and not yet verified
+
+**Verified offline:**
+- `lifecycle_test` covers feed parsing, rejection of a SHA-512 mismatch and of off-host URLs, and the stage-and-apply flow.
+- Spawn Point bundles are rejected when they are unsigned, altered, out of area, contain a symlink or a `..` path, are setuid, or don't match their version.
+- Install, removal of dropped files and the hook all run inside one snapshot.
+- Older releases are refused, and a rollback holds the release.
+- Mutation checks: removing the signature check or the area check makes the test fail.
+- `menu_smoke` covers the Updates page and the arming of the restart.
+- Signatures from `make-ota.py` verify with real minisign 0.12, run in a container, and a tampered manifest fails.
+- A real bundle passes the console's own `check_point_tree`.
+
+**Not yet verified:** a real install on hardware, meaning a pull from GitHub, the minisign binary on the target, `daemon-reload`, the reboot and health rollback on a real btrfs/Limine system.

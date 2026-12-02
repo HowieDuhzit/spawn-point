@@ -1,0 +1,4 @@
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="spawn-gamepad", MODE="0660"
+# The gamepad broker (kiosk user, spawn-gamepad group) creates its virtual mouse
+# and keyboard through uinput. Only the kiosk account is in this group.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="spawn-gamepad", MODE="0660", OPTIONS+="static_node=uinput"

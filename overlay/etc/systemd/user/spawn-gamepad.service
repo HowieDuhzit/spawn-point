@@ -1,0 +1,8 @@
+[Unit]
+Description=Spawn console gamepad navigation
+After=spawn-console.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python /usr/local/lib/spawn-kiosk/gamepad.py
+Restart=always
+RestartSec=2

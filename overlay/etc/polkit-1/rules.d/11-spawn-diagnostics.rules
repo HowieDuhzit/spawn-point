@@ -1,0 +1,37 @@
+// Spawn Point system items (D2): idle suspend and the diagnostics bundle.
+// Grants the kiosk account exactly:
+//   - org.freedesktop.login1.suspend (+ -multiple-sessions when the admin is
+//     also logged in), used by spawn-power when the sleep timer fires;
+//   - org.freedesktop.systemd1.manage-units, verb "start", unit
+//     spawn-diagnostics.service only.
+// Same active-local-session check as 00-spawn-kiosk.rules. Everything else is
+// left unhandled here (no return value) so other files decide.
+//
+// ORDERING: polkit runs rules files in filename order and stops at the first
+// rule that returns a result. 00-spawn-kiosk.rules returns NO for every action
+// it does not list, so as shipped this file is never reached for these
+// actions. 00 must hand these action ids on (return nothing) for this file to
+// take effect; see docs/notes/D2-system.md.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "spawn") return;
+    var suspend = ["org.freedesktop.login1.suspend",
+                   "org.freedesktop.login1.suspend-multiple-sessions"];
+    var mine = suspend.indexOf(action.id) >= 0;
+    if (action.id === "org.freedesktop.systemd1.manage-units") {
+        if (action.lookup("unit") !== "spawn-diagnostics.service") return;
+        if (action.lookup("verb") !== "start") return polkit.Result.NO;
+        mine = true;
+    }
+    if (!mine) return;
+    // QuickShell runs as a systemd user service, outside session-N.scope.
+    // Check its user's active local SDDM session instead of subject.active.
+    try {
+        var session = polkit.spawn(["/usr/bin/loginctl", "show-user", "spawn", "--property=Display", "--value"]).trim();
+        if (!session) return polkit.Result.NO;
+        var active = polkit.spawn(["/usr/bin/loginctl", "show-session", session, "--property=Active", "--value"]).trim();
+        var remote = polkit.spawn(["/usr/bin/loginctl", "show-session", session, "--property=Remote", "--value"]).trim();
+        var user = polkit.spawn(["/usr/bin/loginctl", "show-session", session, "--property=Name", "--value"]).trim();
+        if (active === "yes" && remote === "no" && user === "spawn") return polkit.Result.YES;
+    } catch (e) { }
+    return polkit.Result.NO;
+});

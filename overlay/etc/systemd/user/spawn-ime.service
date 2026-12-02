@@ -1,0 +1,10 @@
+[Unit]
+Description=Spawn on-screen keyboard input method
+After=spawn-console.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python /usr/local/lib/spawn-kiosk/ime/spawn_ime.py
+# Exit 0 means the compositor has no input-method support: stay stopped and
+# let the overlay type through the broker's uinput keyboard.
+Restart=on-failure
+RestartSec=2

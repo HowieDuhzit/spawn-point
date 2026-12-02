@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Sleep timers for the Spawn Point kiosk session. Runs as the kiosk user.
+
+  spawn-power get                       print {"blank_min": N, "sleep_min": N}
+  spawn-power set <blank_min> <sleep_min>
+                                        store the timers (0 = never) in
+                                        ~/.config/spawn-point/power.json and
+                                        restart spawn-idle.service to apply them
+  spawn-power action blank|wake|suspend called by spawn-power-idle.qml:
+                                        DPMS off, DPMS on, systemctl suspend
+
+Every external command goes through run(), the single seam that
+tests/system_test.py replaces (fail closed) so nothing reaches the host.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+DEFAULTS = {'blank_min': 10, 'sleep_min': 60}
+MAX_MINUTES = 1440  # one day; the menu offers far less
+ACTIONS = {
+    # Hyprland 0.56+ with a Lua config takes Lua dispatcher expressions.
+    'blank': ['hyprctl', 'dispatch', 'hl.dsp.dpms({ action = "disable" })'],
+    'wake': ['hyprctl', 'dispatch', 'hl.dsp.dpms({ action = "enable" })'],
+    'suspend': ['systemctl', 'suspend'],
+}
+RELOAD = ['systemctl', '--user', 'try-restart', 'spawn-idle.service']
+
+
+def run(argv):
+    """The only path to an external command. Tests swap this out."""
+    return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          text=True, timeout=20).returncode
+
+
+def config_path():
+    home = os.environ.get('HOME') or '/home/spawn'
+    return pathlib.Path(home) / '.config/spawn-point/power.json'
+
+
+def minutes(value):
+    """A whole number of minutes, 0..MAX_MINUTES, from a CLI string or JSON value."""
+    if isinstance(value, bool):
+        raise ValueError('not a number of minutes')
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 4:
+        number = int(value)
+    else:
+        raise ValueError(f'not a whole number of minutes: {value!r}')
+    if not 0 <= number <= MAX_MINUTES:
+        raise ValueError(f'minutes out of range 0..{MAX_MINUTES}: {number}')
+    return number
+
+
+def load():
+    """The stored timers. A missing or damaged file falls back to the defaults."""
+    settings = dict(DEFAULTS)
+    try:
+        data = json.loads(config_path().read_text())
+    except (OSError, ValueError):
+        return settings
+    if isinstance(data, dict):
+        for key in DEFAULTS:
+            try:
+                settings[key] = minutes(data.get(key, settings[key]))
+            except ValueError:
+                pass
+    return settings
+
+
+def save(settings):
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.power.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(settings, handle)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def main(argv):
+    if argv[:1] == ['get'] and len(argv) == 1:
+        print(json.dumps(load()))
+        return 0
+    if argv[:1] == ['set'] and len(argv) == 3:
+        try:
+            settings = {'blank_min': minutes(argv[1]), 'sleep_min': minutes(argv[2])}
+        except ValueError as error:
+            print(f'spawn-power: {error}', file=sys.stderr)
+            return 2
+        save(settings)
+        # try-restart: a no-op outside the kiosk session, where the unit is not running.
+        run(RELOAD)
+        print(json.dumps(settings))
+        return 0
+    if argv[:1] == ['action'] and len(argv) == 2 and argv[1] in ACTIONS:
+        return 0 if run(ACTIONS[argv[1]]) == 0 else 1
+    print('usage: spawn-power get | set <blank_min> <sleep_min> | action blank|wake|suspend',
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

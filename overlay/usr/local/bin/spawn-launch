@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#   spawn-launch                 (spawn-app.service) wait for the network, then run Spawn
+#   spawn-launch --forward URL   (spawn_links.py only) hand URL to the running Spawn
+set -euo pipefail
+lib="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../share/spawn-kiosk/browser/spawn_links.py"
+# >>> Extra Chromium/Electron flags go here (one array, shared shape with spawn-browser). <<<
+# 2.1 input method (agent G): Wayland IME over text-input-v3.
+extra_flags=(--enable-wayland-ime --wayland-text-input-version=3)
+# Only the owner-started, expiring root marker can enable temporary loopback CDP.
+diagnostic_flags=()
+mapfile -t diagnostic_flags < <(/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-health flags)
+args=()
+if [[ ${1:-} == --forward ]]; then
+  # A second instance: Spawn's single-instance lock passes argv to the running
+  # app (second-instance -> findSpawnUrlInArgv) and this copy exits at once.
+  [[ $# == 2 && ${2,,} == spawn:* ]] || { echo "spawn-launch: --forward needs one spawn: link" >&2; exit 2; }
+  args=("$2")
+else
+  # Let NetworkManager bring up the installer-chosen Wi-Fi or Ethernet first, so
+  # Spawn's first load is not an offline page. Bounded: never hold the console.
+  # Still offline: open the menu at Settings > Wi-Fi and wait for a connection
+  # (bounded; closing the menu launches Spawn at once, offline page and all).
+  nm-online -q -t 30 || /usr/bin/python3 -I "$lib" offline-wait || true
+  # A link that arrived while Spawn was not running (spawn-open-link cold path).
+  pending=$(/usr/bin/python3 -I "$lib" take-pending || true)
+  [[ $pending == spawn:* ]] && args=("$pending")
+  # Keep spawn:// on the kiosk handler if a Spawn update changed its registration.
+  /usr/bin/python3 -I "$lib" ensure-handler || true
+fi
+cd /opt/spawn
+export APPDIR=/opt/spawn
+# electron-updater only acts when APPIMAGE is set; keep it inert so it never
+# tries to replace root-owned /opt/spawn (spawn-update owns updates).
+unset APPIMAGE
+# Electron registers itself as the spawn:// handler under this desktop file
+# name; ~/.local/share/applications/spawn-desktop.desktop is the kiosk's
+# handler, so the registration always lands on it.
+export CHROME_DESKTOP=spawn-desktop.desktop
+# Web links Spawn sends to xdg-open carry this: spawn-browser keeps Spawn pages
+# the app deliberately sent out in the browser instead of bouncing them back.
+export SPAWN_POINT_FROM_APP=1
+export LD_LIBRARY_PATH="/opt/spawn/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Bypass AppRun: its fallback silently adds --no-sandbox when unshare fails.
+# Extracted chrome-sandbox is installed root:root 4755 for that case instead.
+exec ./spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]}" "${diagnostic_flags[@]}" "${args[@]}"

@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Owner-only native Spawn gameplay diagnostic. Temporary loopback CDP; no cache erasure.
+Run sudo spawn-health gpu --seconds 60 --warmup 20, then play inside Spawn.
+Compositor intervals are presentation cadence, not the engine's simulation tick.
+"""
+import argparse,fcntl,json,math,os,pwd,re,shutil,signal,socket,stat,struct,subprocess,tempfile,time
+from pathlib import Path
+import urllib.request
+
+MARKER=Path('/run/spawn-point/gpu-health.json')
+PROFILE=Path('/home/spawn/.config/@spawn/desktop')
+SOFTWARE=re.compile(r'llvmpipe|lavapipe|softpipe|swiftshader|software|basic render|\bwarp\b',re.I)
+
+def run(args,**kw):return subprocess.run(args,**kw)
+
+def flags():
+    try:
+        info=MARKER.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:return
+        if json.loads(MARKER.read_text())['expires']<time.time():return
+        print('--remote-debugging-address=127.0.0.1\n--remote-debugging-port=0')
+    except (OSError,ValueError,KeyError):pass
+
+def stats(values):
+    values=sorted(v for v in values if math.isfinite(v) and v>0)
+    if not values:return {'samples':0,'p50_ms':None,'p95_ms':None,'p99_ms':None}
+    def q(p):return round(values[min(len(values)-1,int((len(values)-1)*p))],3)
+    return {'samples':len(values),'p50_ms':q(.5),'p95_ms':q(.95),'p99_ms':q(.99)}
+
+def frame_stats(events):
+    # Pick one compositor track, never mix processes/threads or count duplicate markers.
+    tracks={}
+    for e in events:
+        if e.get('name') in ('Display::DrawAndSwap','DrawFrame','Display::DrawAndSwapWithParams') and e.get('ph') in ('X','I','i'):
+            tracks.setdefault((e['name'],e.get('pid'),e.get('tid')),set()).add(e['ts'])
+    if not tracks:return dict(stats([]),method='unavailable; no compositor draw markers')
+    key,times=max(tracks.items(),key=lambda row:len(row[1]));times=sorted(times)
+    result=stats([(b-a)/1000 for a,b in zip(times,times[1:])]);result['method']=key[0]+' on one compositor track'
+    result['note']='Presentation intervals during the selected workload; not simulation FPS or input latency.'
+    return result
+
+def filtered_trace(chunks):
+    # Streaming JSON parser: discard non-frame trace events instead of retaining a huge trace.
+    decoder=json.JSONDecoder();buffer='';started=False;frames=[]
+    for chunk in chunks:
+        buffer+=chunk
+        if not started:
+            pos=buffer.find('"traceEvents"')
+            if pos<0:continue
+            pos=buffer.find('[',pos)
+            if pos<0:continue
+            buffer=buffer[pos+1:];started=True
+        while True:
+            buffer=buffer.lstrip(' \r\n\t,')
+            if buffer.startswith(']'):return frames
+            if not buffer:break
+            try:event,end=decoder.raw_decode(buffer)
+            except ValueError:break
+            if event.get('name') in ('Display::DrawAndSwap','DrawFrame','Display::DrawAndSwapWithParams'):
+                frames.append({k:event.get(k) for k in ('name','ph','pid','tid','ts')})
+            buffer=buffer[end:]
+        if len(buffer)>4_000_000:raise ValueError('Oversized trace event')
+    raise ValueError('Incomplete Chromium trace')
+
+def gpu_state(app,probe,virtualization):
+    words=' '.join(str(v) for v in list(app.values())+list(probe.get('info',{}).values()))
+    software=app.get('adapter')=='software' or probe.get('fallback') is True or bool(SOFTWARE.search(words))
+    confirmed=not software and virtualization=='none' and app.get('adapter')=='hardware' and probe.get('device_ok') is True
+    return {'software_fallback':software,'physical_gpu_confirmed':confirmed,
+            'status':'software-fallback' if software else 'hardware-confirmed' if confirmed else 'unverified'}
+
+class CDP:
+    def __init__(self,url):
+        import websocket
+        self.ws=websocket.create_connection(url,timeout=20,suppress_origin=True)
+        self.seq=0;self.events=[]
+    def call(self,method,params=None):
+        self.seq+=1;n=self.seq;self.ws.send(json.dumps({'id':n,'method':method,'params':params or {}}))
+        while True:
+            r=json.loads(self.ws.recv())
+            if r.get('id')==n:
+                if 'error' in r:raise RuntimeError(str(r['error']))
+                return r.get('result',{})
+            self.events.append(r)
+    def evaluate(self,expression):
+        r=self.call('Runtime.evaluate',{'expression':expression,'awaitPromise':True,'returnByValue':True,'timeout':15000})
+        if 'exceptionDetails' in r:raise RuntimeError('Diagnostic page script failed')
+        return r.get('result',{}).get('value')
+    def close(self):self.ws.close()
+
+PROBE='''(async()=>{
+ if(!navigator.gpu)return {api:false};
+ const a=await navigator.gpu.requestAdapter({powerPreference:'high-performance'});
+ if(!a)return {api:true,adapter:false};
+ const i=a.info||{};let d;
+ try{d=await a.requestDevice();const b=d.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});d.queue.writeBuffer(b,0,new Uint32Array([7]));await d.queue.onSubmittedWorkDone();b.destroy();d.destroy();return {api:true,device_ok:true,fallback:i.isFallbackAdapter===true||a.isFallbackAdapter===true,info:{vendor:i.vendor,architecture:i.architecture,description:i.description},features:Array.from(a.features),limits:{maxBufferSize:a.limits.maxBufferSize,maxStorageBufferBindingSize:a.limits.maxStorageBufferBindingSize}};}catch(e){if(d)d.destroy();return {api:true,device_ok:false,error:String(e).slice(0,200)};}
+})()'''
+
+def telemetry():
+    rows=[]
+    try:
+        r=run(['/usr/bin/nvidia-smi','--query-gpu=temperature.gpu,memory.used,utilization.gpu','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=3)
+        if r.returncode==0:
+            for line in r.stdout.splitlines():
+                t,m,u=[float(x.strip()) for x in line.split(',')];rows.append({'driver':'nvidia','temperature_c':t,'memory_mib':m,'utilization_percent':u})
+    except (OSError,ValueError,subprocess.TimeoutExpired):pass
+    for card in Path('/sys/class/drm').glob('card[0-9]*'):
+        if '-' in card.name:continue
+        device=card/'device'; driver=device/'driver'
+        if not driver.exists() or driver.resolve().name!='amdgpu':continue
+        row={'driver':'amdgpu'}
+        for key,path,scale in [('memory_mib',device/'mem_info_vram_used',1048576),('utilization_percent',device/'gpu_busy_percent',1)]:
+            try:row[key]=round(float(path.read_text())/scale,2)
+            except (OSError,ValueError):pass
+        for t in device.glob('hwmon/hwmon*/temp1_input'):
+            try:row['temperature_c']=float(t.read_text())/1000
+            except (OSError,ValueError):pass
+        rows.append(row)
+    return rows
+
+def endpoint():
+    lines=(PROFILE/'DevToolsActivePort').read_text().splitlines()
+    port=int(lines[0]);path=lines[1]
+    if not 1<=port<=65535 or not re.fullmatch(r'/devtools/browser/[\w-]+',path):raise ValueError('Invalid local diagnostic endpoint')
+    return port,'ws://127.0.0.1:'+str(port)+path
+
+def app_version():
+    with open('/opt/spawn/resources/app.asar','rb') as f:
+        head=f.read(16);_,size,_,length=struct.unpack('<4I',head)
+        if length>64_000_000:raise ValueError('Invalid application archive')
+        item=json.loads(f.read(length))['files']['package.json']
+        f.seek(8+size+int(item['offset']))
+        return json.loads(f.read(item['size']))['version']
+
+def cleanup():
+    if os.geteuid()!=0:raise RuntimeError('cleanup requires owner privileges')
+    MARKER.unlink(missing_ok=True)
+    account=pwd.getpwnam('spawn');runtime='/run/user/'+str(account.pw_uid)
+    env=dict(os.environ,XDG_RUNTIME_DIR=runtime,DBUS_SESSION_BUS_ADDRESS='unix:path='+runtime+'/bus')
+    run(['/usr/bin/systemctl','--user','restart','spawn-app.service'],env=env,user=account.pw_uid,group=account.pw_gid,extra_groups=os.getgrouplist('spawn',account.pw_gid),check=True,timeout=30)
+    (PROFILE/'DevToolsActivePort').unlink(missing_ok=True)
+
+def worker(args):
+    if os.geteuid()==0:raise RuntimeError('The diagnostic worker must not run as root')
+    browser=page=None
+    try:
+        for _ in range(45):
+            try:
+                port,url=endpoint();browser=CDP(url);break
+            except (OSError,ValueError,RuntimeError):time.sleep(1)
+        if browser is None:raise RuntimeError('Spawn diagnostic connection did not become ready')
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        targets=json.loads(opener.open('http://127.0.0.1:'+str(port)+'/json/list',timeout=5).read())
+        target=next(t for t in targets if t['type']=='page' and 'spawn.co' in t.get('url',''))
+        page=CDP(target['webSocketDebuggerUrl'])
+        if args.url:
+            page.call('Page.navigate',{'url':args.url})
+            time.sleep(8)
+        print('Start the game and play now; warmup '+str(args.warmup)+' seconds.',flush=True)
+        time.sleep(args.warmup)
+        app=page.evaluate("Promise.race([window.spawn?.gpu?.()||Promise.resolve({}),new Promise(r=>setTimeout(()=>r({}),8000))])") or {}
+        probe=page.evaluate(PROBE) or {}
+        # Network events are recorded without URLs, account data or request content.
+        page.evaluate("globalThis.__spawnHealthNetwork=[];for(const n of ['online','offline'])addEventListener(n,()=>globalThis.__spawnHealthNetwork.push({event:n,ms:performance.now()}));true")
+        page.evaluate("globalThis.__spawnHealthPads={};globalThis.__spawnHealthPadTimer=setInterval(()=>{for(const p of navigator.getGamepads())if(p){const k=String(p.index);const r=globalThis.__spawnHealthPads[k]||(globalThis.__spawnHealthPads[k]={id:p.id.slice(0,120),buttons:[],axes:[],samples:0});r.samples++;p.buttons.forEach((b,i)=>{if(b.pressed&&!r.buttons.includes(i))r.buttons.push(i)});p.axes.forEach((v,i)=>r.axes[i]=Math.max(r.axes[i]||0,Math.abs(v)));}},20);true")
+        system_gpu=browser.call('SystemInfo.getInfo').get('gpu',{})
+        chromium={'feature_status':system_gpu.get('featureStatus',{}),'renderer':system_gpu.get('auxAttributes',{}).get('glRenderer')}
+        frame_tree=page.call('Page.getFrameTree')['frameTree']
+        game_frame_count=len(frame_tree.get('childFrames',[]))
+        browser.call('Tracing.start',{'categories':'cc,viz,benchmark','transferMode':'ReturnAsStream','options':'record-until-full'})
+        sensors=[];start=time.monotonic()
+        while time.monotonic()-start<args.seconds:
+            sensors.append({'elapsed_s':round(time.monotonic()-start,2),'gpus':telemetry()});time.sleep(1)
+        browser.call('Tracing.end')
+        deadline=time.monotonic()+20;stream=None
+        while time.monotonic()<deadline:
+            for event in browser.events:
+                if event.get('method')=='Tracing.tracingComplete':stream=event['params'].get('stream')
+            if stream:break
+            browser.events.append(json.loads(browser.ws.recv()))
+        trace=[]
+        if stream:
+            def chunks():
+                total=0
+                while total<256_000_000:
+                    part=browser.call('IO.read',{'handle':stream,'size':65536})
+                    data=part.get('data','');total+=len(data);yield data
+                    if part.get('eof'):return
+                raise ValueError('Trace size limit exceeded')
+            try:trace=filtered_trace(chunks())
+            finally:browser.call('IO.close',{'handle':stream})
+        network=page.evaluate("(async()=>{let reachable=false;try{const r=await fetch(location.origin,{method:'HEAD',cache:'no-store',signal:AbortSignal.timeout(5000)});reachable=r.ok}catch(e){}return {online:navigator.onLine,http_reachable:reachable,context_survived:Array.isArray(globalThis.__spawnHealthNetwork),events:globalThis.__spawnHealthNetwork||[]}})()")
+        pads=page.evaluate('clearInterval(globalThis.__spawnHealthPadTimer);globalThis.__spawnHealthPads')
+        virtual=run(['/usr/bin/systemd-detect-virt'],capture_output=True,text=True).stdout.strip() or 'unknown'
+        report={'schema':1,'client':app_version(),'app_gpu':app,'chromium':chromium,'gamepads':pads,'webgpu_probe':probe,'gpu':gpu_state(app,probe,virtual),
+                'frame_intervals':frame_stats(trace),'telemetry':sensors,'network':network,
+                'workload':{'seconds':args.seconds,'game_iframes_observed':game_frame_count,
+                            'gameplay_verified':False,'note':'Owner must verify a game was actively played. No automatic certification from a page or frame count.'}}
+        Path(args.report).write_text(json.dumps(report,indent=2)+'\n')
+        print(json.dumps(report['gpu']),flush=True)
+    finally:
+        if page:page.close()
+        if browser:browser.close()
+
+def owner(args):
+    if os.geteuid()!=0:raise RuntimeError('Run sudo spawn-health gpu from the owner account')
+    account=pwd.getpwnam('spawn');runtime=Path('/run/user')/str(account.pw_uid)
+    if not runtime.is_dir():raise RuntimeError('Spawn session must be running')
+    MARKER.parent.mkdir(parents=True,exist_ok=True)
+    with (MARKER.parent/'gpu-health.lock').open('w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        work=Path(tempfile.mkdtemp(prefix='spawn-health-',dir=runtime));os.chown(work,account.pw_uid,account.pw_gid)
+        env=dict(os.environ,HOME=account.pw_dir,XDG_RUNTIME_DIR=str(runtime),DBUS_SESSION_BUS_ADDRESS='unix:path='+str(runtime/'bus'))
+        def service(action):
+            run(['/usr/bin/systemctl','--user',action,'spawn-app.service'],env=env,user=account.pw_uid,group=account.pw_gid,extra_groups=os.getgrouplist('spawn',account.pw_gid),check=True,timeout=30)
+        try:
+            MARKER.write_text(json.dumps({'expires':time.time()+600}));MARKER.chmod(0o644)
+            # Independent systemd watchdog cleans up even if this owner process is killed.
+            run(['/usr/bin/systemd-run','--quiet','--collect','--unit=spawn-health-cleanup',
+                 '--on-active='+str(args.seconds+args.warmup+120)+'s','--timer-property=AccuracySec=1s',
+                 '/usr/bin/python3','-I','/usr/local/lib/spawn-kiosk/spawn-health','cleanup'],check=True,timeout=15)
+
+            (PROFILE/'DevToolsActivePort').unlink(missing_ok=True)
+            service('restart')
+            call=['/usr/bin/python3','-I','/usr/local/lib/spawn-kiosk/spawn-health','worker','--seconds',str(args.seconds),'--warmup',str(args.warmup),'--report',str(work/'report.json')]
+            if args.url:call+=['--url',args.url]
+            run(call,env=env,user=account.pw_uid,group=account.pw_gid,extra_groups=os.getgrouplist('spawn',account.pw_gid),check=True,timeout=args.seconds+args.warmup+150)
+            report=work/'report.json'
+            if report.is_symlink() or report.stat().st_size>2_000_000:raise RuntimeError('Invalid diagnostic output')
+            data=json.loads(report.read_text());out=Path('/var/lib/spawn-point/health');out.mkdir(parents=True,exist_ok=True,mode=0o700);out.chmod(0o700)
+            (out/'gpu.json').write_text(json.dumps(data,indent=2)+'\n');print('Report: /var/lib/spawn-point/health/gpu.json')
+        finally:
+            MARKER.unlink(missing_ok=True)
+            run(['/usr/bin/systemctl','stop','spawn-health-cleanup.timer'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+            try:service('restart')
+            finally:
+                (PROFILE/'DevToolsActivePort').unlink(missing_ok=True)
+                shutil.rmtree(work,ignore_errors=True)
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('action',choices=['gpu','worker','flags','cleanup']);p.add_argument('--seconds',type=int,default=60);p.add_argument('--warmup',type=int,default=20);p.add_argument('--report');p.add_argument('--url');a=p.parse_args()
+    if not 5<=a.seconds<=120 or not 0<=a.warmup<=60:p.error('seconds 5..120; warmup 0..60')
+    if a.url and not re.fullmatch(r'https://(?:www\.)?spawn\.co/@[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',a.url):p.error('URL must be an official Spawn game URL without query or credentials')
+    if a.action=='flags':flags()
+    elif a.action=='cleanup':cleanup()
+    elif a.action=='worker':worker(a)
+    else:owner(a)

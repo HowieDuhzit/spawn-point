@@ -1,0 +1,17 @@
+# Spawn 7 compatibility review — 2026-12-01
+
+Source: [official Spawn 7 release notes](https://www.spawn.co/about/spawn-7). Saved page/text under `research/`. Spawn 7 names an engine generation, not a desktop package version. Its compute/rendering requirement makes real WebGPU adapter and game acceptance the priority; a working compositor or Vulkan package alone is insufficient.
+
+## Project-specific findings
+
+1. The ISO pins desktop 0.7.49 / Electron 43.8.0. The [official Linux update manifest](https://spawnfile.io/desktop/releases/latest-linux.yml) observed today advertises desktop 0.7.122, dated 2026-11-30. The separately downloaded candidate passes its advertised SHA512; SHA256 `cbbe324c3f44f2f8c08c62b3b2bdabf1aca3a5547975d98c11f02de28aed9559`. Candidate remains under `research/`, not deployed.
+2. Candidate Electron is 45.3.0. It has hardware-dependent Linux GPU paths and GPU-pass journaling. Keep its own decision logic; test actual WebGPU on target hardware before adding blanket Vulkan/ANGLE flags. NVIDIA/Wayland has specific handling. The wrapper strips Steam's overlay preload; this is not a requirement to install Steam.
+3. Packaging changed: candidate `spawn-desktop` is a Bash launcher executing native `spawn-desktop-bin`; StartupWMClass is `spawn-desktop`. Existing prepare.py and lifecycle check_tree require `StartupWMClass=Spawn` and need adjustment before approving the update. The compositor regex already includes both. Comparing the actual old/new native ELF binaries finds no additional DT_NEEDED libraries. Existing AppRun sandbox bypass should remain bypassed by our launcher, retaining the sandbox helper.
+4. Add owner-only native Chromium WebGPU acceptance: report actual adapter/software fallback, limits/features, sustained representative-game frame times, GPU memory and temperatures. Keep any diagnostic CDP port loopback and temporary; do not leave DevTools in the kiosk. Existing first-boot inventory/power-profile review does not measure these.
+5. Existing PipeWire, microphone controls, Bluetooth audio, display modes, input method and controller broker cover the basic OS plumbing. Validate headset input/output and actual controller gameplay. Preserve plain Escape for Spawn; the system menu uses Super+Escape. Optional microphone test/mute indicator and hybrid-GPU selection after detection would be useful next additions.
+6. Preserve the app profile/cache across routine reboots and updates. Limited offline continuation is not a promise of offline startup, downloads or multiplayer; test network loss/rejoin instead of inventing an OS offline mode.
+7. Use existing output resolution controls when needed; HDR/VRR should be optional and tested per display. Spawn lists user-selectable engine quality settings, console exports, an offline editor and C# as future work. No separate physics engine, Godot, .NET or Steam package follows from these notes. Source games can use Git/agents; keep development access in owner workspaces, outside the unauthenticated session.
+
+## Artifact boundary
+
+The completed OpenCode rebuild is `output/spawn-point.iso`, SHA256 `a7a3b67b168a369b20ac15317ae925efc3809ee5b191c99d9de6012ad2df00cf`, 7,504,590,848 bytes. Fourteen critical embedded files match the prepared profile; OpenCode target manifest and offline package verified. This image still pins Spawn 0.7.49. Latest candidate not installed. Existing flashed USB unchanged. The VM default-model request hit a free-usage limit and made no power-profile change. No full GPU/game acceptance is claimed.

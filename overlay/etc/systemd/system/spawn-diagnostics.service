@@ -1,0 +1,21 @@
+[Unit]
+Description=Spawn Point diagnostics bundle
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/diagnostics
+TimeoutStartSec=180
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Read-only view of the system; tmpfiles.d/spawn-diagnostics.conf creates the
+# two writable directories. A USB stick is mounted (if needed) inside this
+# unit's private mount namespace under /run/spawn-point, and unmounted again.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-/var/lib/spawn-point -/run/spawn-point
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0022

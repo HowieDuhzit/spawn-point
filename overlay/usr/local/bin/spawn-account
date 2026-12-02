@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+lib="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../share/spawn-kiosk/browser/spawn_links.py"
+exec /usr/bin/python3 -I "$lib" account "${1:-status}"

@@ -1,0 +1,21 @@
+# First boot after a root swap (factory reset or automatic update rollback):
+# moves /swap (and /.snapshots for a rollback) into the new root, deletes the
+# previous root, and for a factory reset resets the kiosk account's home.
+# Armed by /var/lib/spawn-point/root-swap-pending.json, written into the new
+# root before the swap. Runs before the display manager can start Spawn.
+[Unit]
+Description=Spawn Point: finish factory reset or rollback
+DefaultDependencies=no
+ConditionPathExists=/var/lib/spawn-point/root-swap-pending.json
+After=systemd-remount-fs.service
+Before=sysinit.target swap.target home.mount display-manager.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/spawn-kiosk/factory-reset --finish
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=sysinit.target

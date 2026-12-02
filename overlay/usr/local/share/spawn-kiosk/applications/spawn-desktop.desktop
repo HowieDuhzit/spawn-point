@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Spawn link
+Exec=/usr/local/bin/spawn-open-link %u
+MimeType=x-scheme-handler/spawn;
+NoDisplay=true

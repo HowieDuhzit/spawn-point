@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec qs -p /usr/local/share/spawn-kiosk/shell.qml ipc call console toggle

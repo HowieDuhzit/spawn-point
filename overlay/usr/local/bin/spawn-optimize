@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case ${1:---status} in
+  --status) cat /var/lib/spawn-point/hardware/status.json ;;
+  --retry)
+    [[ $EUID == 0 ]] || { echo 'Run sudo spawn-optimize --retry from the owner account.' >&2; exit 1; }
+    systemctl stop spawn-hardware-setup.service spawn-hardware-review.service spawn-hardware-profile.service
+    rm -f /var/lib/spawn-point/hardware/complete /var/lib/spawn-point/hardware/ai/result.json
+    systemctl start --no-block spawn-hardware-setup.service
+    ;;
+  *) echo 'Usage: spawn-optimize [--status|--retry]' >&2; exit 2 ;;
+esac

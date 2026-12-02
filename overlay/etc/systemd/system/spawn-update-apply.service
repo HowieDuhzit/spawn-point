@@ -1,0 +1,14 @@
+# Started by the kiosk overlay ("install updates"). Swaps a staged Spawn into
+# /opt/spawn (previous kept as /opt/spawn.prev), then installs a staged Spawn
+# Point release and runs pacman -Syu after one snapper pre-snapshot. The next
+# boot is checked by spawn-update-health.
+[Unit]
+Description=Spawn Point: install updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/spawn-kiosk/spawn-update apply
+PrivateTmp=yes
+TimeoutStartSec=6h

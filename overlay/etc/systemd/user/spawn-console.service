@@ -1,0 +1,7 @@
+[Unit]
+Description=Spawn power overlay
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/qs --no-duplicate -p /usr/local/share/spawn-kiosk/shell.qml
+Restart=always
+RestartSec=2

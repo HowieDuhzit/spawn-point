@@ -1,0 +1,17 @@
+{
+  "iso": {
+    "url": "https://github.com/omacom/omarchy-iso.git",
+    "path": "upstream",
+    "commit": "31a65f89511a210bdf5209149cfc493913217d04"
+  },
+  "omarchy": {
+    "url": "https://github.com/omacom/omarchy.git",
+    "path": "sources/omarchy",
+    "commit": "4fa93e9f4c4f1e573009100d300141eff5270e6f"
+  },
+  "packages": {
+    "url": "https://github.com/omacom/omarchy-pkgs.git",
+    "path": "sources/omarchy-pkgs",
+    "commit": "bbfd2d7553e59488aaf370c2c5f689b3ef0df930"
+  }
+}

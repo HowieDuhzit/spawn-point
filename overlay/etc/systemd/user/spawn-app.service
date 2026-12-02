@@ -1,0 +1,8 @@
+[Unit]
+Description=Spawn native console application
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/local/bin/spawn-launch
+Restart=always
+RestartSec=3
+KillMode=control-group

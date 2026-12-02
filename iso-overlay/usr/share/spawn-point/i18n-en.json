@@ -1,0 +1,19 @@
+{
+  "space.detail": "%1 has %2 of usable free space; Spawn Point needs at least 32GB.",
+  "esp.own": "Spawn Point will create its own dedicated EFI partition in free space.",
+  "freeSpace.title": "Install Spawn Point in the %1 of free space.",
+  "disk.intro": "Let's select where to install Spawn Point...",
+  "tool.hint": "Create unallocated free space for Spawn Point, then write changes and quit.",
+  "tool.warning": "Do not create a Spawn Point partition here — leave the target area as Free space.",
+  "mode.intro": "Let's select how to install Spawn Point...",
+  "finish.title": "Installed Spawn Point",
+  "finish.titleWithTime": "Installed Spawn Point in %1",
+  "failure.title": "Spawn Point installation stopped",
+  "progress.tip.spawnMenu": "Super + Escape or the controller's Guide button opens the Spawn Point menu",
+  "progress.tip.spawnCombo": "No Guide button? Hold Select (Back/View) and press Start to open the menu",
+  "progress.tip.spawnNav": "In the menu: D-pad or left stick to move, A to select, B to go back",
+  "progress.tip.spawnPower": "Restart and Shut Down live in the Spawn Point menu, behind a confirm",
+  "progress.tip.spawnWifi": "Spawn Point rejoins the Wi-Fi you picked here on every boot",
+  "progress.tip.spawnAdmin": "Your admin account stays for maintenance; Spawn runs as a locked-down user",
+  "progress.tip.spawnBoot": "After the reboot the PC signs in by itself and opens Spawn"
+}

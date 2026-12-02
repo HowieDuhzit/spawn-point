@@ -1,0 +1,25 @@
+{
+  "id": "wasd-mouselook",
+  "name": "WASD + mouse look",
+  "match": null,
+  "mappings": {
+    "left_stick": {"keys": {"up": "w", "left": "a", "down": "s", "right": "d"}},
+    "right_stick": {"look": {"speed": 1.0, "invert_y": false}},
+    "rt": {"mouse": "left"},
+    "lt": {"mouse": "right"},
+    "a": "space",
+    "b": "c",
+    "x": "r",
+    "y": "e",
+    "lb": "q",
+    "rb": "f",
+    "l3": "leftshift",
+    "r3": "v",
+    "dpad_up": "1",
+    "dpad_right": "2",
+    "dpad_down": "3",
+    "dpad_left": "4",
+    "start": "esc",
+    "select": "tab"
+  }
+}

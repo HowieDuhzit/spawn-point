@@ -1,0 +1,520 @@
+"""Render and exercise the real QML with every system-changing seam replaced by a recorder.
+Uses Qt's offscreen backend; never sends power, unit, display, timer or volume
+requests to the host. Live host state (Wi-Fi, Bluetooth) is only read, never scanned.
+"""
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+
+root = pathlib.Path(__file__).resolve().parents[1]
+source = root / 'overlay/usr/local/share/spawn-kiosk'
+fixture = root / 'tests/.menu-fixture'
+fixture.mkdir(exist_ok=True)
+for entry in ['fonts', 'spawn-logo-1.svg']:
+    if (source / entry).is_dir():
+        shutil.copytree(source / entry, fixture / entry, dirs_exist_ok=True)
+    else:
+        shutil.copy2(source / entry, fixture / entry)
+original = (source / 'shell.qml').read_text()
+qml = original
+# Preserve content and handlers, only replace the compositor-specific surface.
+qml = qml.replace('PanelWindow {', 'FloatingWindow {')
+qml = qml.replace('anchors { top: true; bottom: true; left: true; right: true }', 'implicitWidth: 1280; implicitHeight: 800')
+qml = '\n'.join(line for line in qml.splitlines() if 'WlrLayershell.' not in line and 'exclusionMode:' not in line
+                and 'anchors { bottom: true; left: true; right: true }' not in line
+                and 'anchors { top: true; right: true }' not in line
+                and 'anchors { top: true; left: true; right: true }' not in line
+                and 'anchors { top: true }' not in line and 'margins.top:' not in line and 'margins.right:' not in line)
+qml = qml.replace('implicitHeight: 318', 'implicitWidth: 1280; implicitHeight: 318')
+
+# ---- seams: fail closed --------------------------------------------------------
+# Every system-changing action in shell.qml goes through one named seam. Each is
+# swapped for a recorder here. If an anchor is missing or appears twice, or any
+# real command path survives the swap, refuse to launch: an earlier version of
+# this test missed the swap and really rebooted the host, twice.
+record = fixture / 'power-request.txt'
+record.unlink(missing_ok=True)
+calls_log = fixture / 'seam-calls.jsonl'
+calls_log.unlink(missing_ok=True)
+status_dir = fixture / 'status'
+shutil.rmtree(status_dir, ignore_errors=True)
+status_dir.mkdir()
+stub = fixture / 'helper-stub.py'
+stub.write_text('''import json, pathlib, sys
+log, seam, *args = sys.argv[1:]
+with open(log, 'a') as f:
+    f.write(json.dumps([seam] + args) + '\\n')
+here = pathlib.Path(log).parent
+if seam == 'display' and args[:1] == ['list']:
+    print((here / 'display-list.json').read_text())
+elif seam == 'power' and args[:1] == ['get']:
+    print((here / 'power-get.json').read_text())
+''')
+(fixture / 'display-list.json').write_text(json.dumps({'monitors': [{
+    'name': 'HDMI-A-1', 'description': 'Fixture TV 55',
+    'modes': ['3840x2160@60.00Hz', '3840x2160@30.00Hz', '2560x1440@120.00Hz', '1920x1080@120.00Hz', '1920x1080@60.00Hz'],
+    'current': '3840x2160@60.00Hz', 'scale': 1.5, 'vrr': False}]}))
+(fixture / 'power-get.json').write_text(json.dumps({'blank_minutes': 5, 'sleep_minutes': 30}))
+
+
+def recorder(seam):
+    return json.dumps(['/usr/bin/python3', '-I', str(stub), str(calls_log), seam])
+
+
+SEAMS = {
+    'account': ('readonly property var accountHelper: ["/usr/local/bin/spawn-account"]',
+                'readonly property var accountHelper: ' + recorder('account')),
+    'microphone': ('readonly property var microphoneHelper: ["/usr/local/lib/spawn-kiosk/spawn-microphone"]',
+                   'readonly property var microphoneHelper: ' + recorder('microphone')),
+
+    'power': ('readonly property var powerCommand: ["/usr/bin/systemctl"]',
+              'readonly property var powerCommand: ["/usr/bin/python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])", "' + str(record) + '"]'),
+    'unit': ('readonly property var unitCommand: root.powerCommand.concat(["start"])',
+             'readonly property var unitCommand: ' + recorder('unit')),
+    'display': ('readonly property var displayHelper: ["/usr/local/lib/spawn-kiosk/spawn-display"]',
+                'readonly property var displayHelper: ' + recorder('display')),
+    'timers': ('readonly property var powerHelper: ["/usr/local/lib/spawn-kiosk/spawn-power"]',
+               'readonly property var powerHelper: ' + recorder('power')),
+    'status': ('readonly property string statusDir: "/run/spawn-point"',
+               'readonly property string statusDir: "' + str(status_dir) + '"'),
+    'volume': ('''    function setVolume(node, value: real, unmute: bool): void {
+        node.audio.volume = value;
+        if (unmute) node.audio.muted = false;
+    }''', '''    property var volumeLog: []
+    function setVolume(node, value: real, unmute: bool): void { root.volumeLog = root.volumeLog.concat([value]); }'''),
+    # A fixture sink, so the volume rows render without touching the host's audio.
+    'sink': ('readonly property var sink: Pipewire.defaultAudioSink',
+             'readonly property var sink: ({ id: -1, description: "fixture speakers", audio: { volume: 0.5, muted: false } })'),
+    # Same countdown logic, shorter wait.
+    'countdown': ('readonly property int displayConfirmSeconds: 15', 'readonly property int displayConfirmSeconds: 2'),
+}
+for name, (anchor, replacement) in SEAMS.items():
+    if original.count(anchor) != 1:
+        raise SystemExit(f'menu_smoke: {name} seam anchor not found exactly once; refusing to run (it could act on the host)')
+    qml = qml.replace(anchor, replacement)
+real_paths = ['systemctl', 'pkexec', 'hyprctl', 'loginctl', 'nmcli', 'bluetoothctl', 'wpctl', 'poweroff"]',
+              'spawn-display', 'spawn-power', '/usr/local/lib/spawn-kiosk', '/run/spawn-point',
+              'Pipewire.defaultAudioSink', 'audio.volume =']
+left = [p for p in real_paths if p in qml]
+if left:
+    raise SystemExit(f'menu_smoke: real command paths remain in the fixture {left}; refusing to run')
+# Every process the fixture can start is built from a swapped seam, or is the
+# read-only address lookup. Detached launches only reach the sign-in pane.
+seam_names = ('root.powerCommand', 'root.unitCommand', 'root.displayHelper', 'root.powerHelper', 'root.microphoneHelper', 'root.accountHelper')
+for rhs in re.findall(r'\.command\s*=\s*([^;\n]+)', qml):
+    if not rhs.strip().startswith(seam_names):
+        raise SystemExit(f'menu_smoke: process built outside a seam ({rhs.strip()}); refusing to run')
+for literal in re.findall(r'command:\s*(\[[^\]]*\])', qml):
+    if not literal.startswith('["/usr/bin/ip"'):
+        raise SystemExit(f'menu_smoke: literal process command {literal}; refusing to run')
+for target in re.findall(r'execDetached\(\[\s*"([^"]+)"', qml):
+    if target != '/usr/local/bin/spawn-browser':
+        raise SystemExit(f'menu_smoke: detached launch of {target}; refusing to run')
+# Sockets (controller, ime) and the account status file only reach the private
+# runtime dir set below.
+if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 3 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', ''):
+    raise SystemExit('menu_smoke: unexpected socket or file path in the fixture; refusing to run')
+qml = qml.replace('    PanelWindow {', '    FloatingWindow {')
+# Never scan the host's radios: settings pages only read live state here.
+for name in ('startScanning', 'stopScanning'):
+    head = f'    function {name}(): void {{\n'
+    start = qml.index(head) + len(head)
+    qml = qml[:start] + '        return;\n' + qml[start:]
+shots = root / 'output/console-settings'
+shots.mkdir(parents=True, exist_ok=True)
+# Test-only IPC: read state and grab surfaces. Never changes anything.
+grab = lambda item, name: f'{item}.grabToImage(result => result.saveToFile("{shots}/{name}.png"))'
+qml = qml.replace('    function page(): string { return root.page; }',
+                  '    function page(): string { return root.page; }\n'
+                  '        function osk(): void { root.focusNet = null; root.push("password"); }\n'
+                  '        function typed(): string { return root.password; }\n'
+                  '        function kb(): void { root.setKeyboard(true); }\n'
+                  '        function kbOpen(): bool { return root.keyboardOpen; }\n'
+                  '        function kbLayer(): string { return root.kbLayer; }\n'
+                  '        function kbShot(name: string): void { keyboardSurface.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
+                  '        function quickShot(): void { ' + grab('quickSurface', 'quick-panel') + '; }\n'
+                  '        function toastShot(name: string): void { toastSurface.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
+                  '        function shot(name: string): void { scene.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
+                  '        function rowDump(): string { return JSON.stringify(root.rows.map(r => [r.kind, r.label, (r.detail || "") + (r.display ? " " + r.display : ""), r.key || ""])); }\n'
+                  '        function quickDump(): string { return JSON.stringify(root.quickRows.map(r => [r.kind, r.label, r.detail || "", r.key || ""])); }\n'
+                  '        function selectedKey(): string { return (root.rows[root.selected] || {}).key || ""; }\n'
+                  '        function quickKey(): string { return (root.quickRows[root.quickSelected] || {}).key || ""; }\n'
+                  '        function pendingKey(): string { return root.pending; }\n'
+                  '        function toast(): string { return root.toastText; }\n'
+                  '        function volumes(): string { return JSON.stringify(root.volumeLog); }')
+qml = qml.replace('    IpcHandler {', '''    Timer {
+        interval: 500; running: root.opened; repeat: false
+        onTriggered: scene.grabToImage(result => result.saveToFile("''' + str(root / 'output/console-menu-preview.png') + '''"))
+    }
+    IpcHandler {''', 1)
+(fixture / 'shell.qml').write_text(qml)
+
+# A fake gamepad broker and a fake input-method daemon on a private runtime
+# dir: they prove the overlay's half of both socket protocols without touching
+# real input.
+runtime = fixture / 'run'
+(runtime / 'spawn-point').mkdir(parents=True, exist_ok=True)
+PROFILES = [{'id': 'wasd-platformer', 'name': 'platformer (wasd)', 'match': ['Pixel Run', 'Jump*']},
+            {'id': 'twin-stick', 'name': 'twin stick shooter', 'match': 'Arena*'},
+            {'id': 'racing', 'name': 'racing (pinned only)', 'match': None}]
+class FakeServer:
+    def __init__(self, name, greeting, replies):
+        path = runtime / 'spawn-point' / name
+        path.unlink(missing_ok=True)
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.server.bind(str(path)); self.server.listen(2)
+        self.received, self.clients, self.greeting, self.replies = [], [], greeting, replies
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            try: conn, _ = self.server.accept()
+            except OSError: return
+            self.clients.append(conn)
+            if self.greeting: conn.sendall(self.greeting.encode())
+            threading.Thread(target=self.read, args=(conn,), daemon=True).start()
+    def read(self, conn):
+        buf = b''
+        while True:
+            try: data = conn.recv(4096)
+            except OSError: break
+            if not data: break
+            buf += data
+            *lines, buf = buf.split(b'\n')
+            for l in lines:
+                self.received.append(l.decode())
+                if l.decode() in self.replies: conn.sendall(self.replies[l.decode()].encode())
+    def say(self, line):
+        for c in self.clients: c.sendall((line + '\n').encode())
+    def close(self): self.server.close()
+broker = FakeServer('controller.sock', 'state mouse=1 speed=1.50 rumble=1 automode=1\n',
+                    {'profiles?': 'profiles ' + json.dumps(PROFILES) + '\nprofile platformer (wasd)\tauto\n'})
+# Not ready at first, so the keyboard checks below cover the broker fallback.
+ime = FakeServer('ime.sock', '', {'ime hello': 'ime ready 0\n'})
+received, broker_say = broker.received, broker.say
+env = dict(os.environ, QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', XDG_RUNTIME_DIR=str(runtime))
+log = (root / 'logs/menu-smoke.log').open('w')
+process = subprocess.Popen(['qs', '-p', str(fixture / 'shell.qml')], env=env, stdout=log, stderr=subprocess.STDOUT)
+
+def call(method, *args):
+    return subprocess.check_output(['qs', '-p', str(fixture / 'shell.qml'), 'ipc', 'call', 'console', method, *args], env=env, text=True, stderr=subprocess.DEVNULL).strip()
+def seam_calls(kind=None):
+    if not calls_log.exists(): return []
+    calls = [json.loads(l) for l in calls_log.read_text().splitlines() if l.strip()]
+    return [c[1:] for c in calls if kind is None or c[0] == kind]
+def wait(cond, what, timeout=4.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond(): return
+        time.sleep(.1)
+    raise AssertionError('timed out waiting for ' + what + '; page ' + call('page') + ' selected ' + call('selectedKey') + '; rows: ' + labels())
+def rows(): return json.loads(call('rowDump'))
+def labels(): return ' | '.join(r[1] + ' ' + r[2] for r in rows())
+def goto(key, quick=False):
+    for _ in range(30):
+        if call('quickKey' if quick else 'selectedKey') == key: return
+        if quick: broker_say('quick down'); time.sleep(.12)
+        else: call('input', 'down')
+    raise AssertionError(f'row {key} not reachable; rows: {labels()}')
+def is_true(v): return v in ('true', '1')
+def shot(name):
+    time.sleep(.35); call('shot', name); time.sleep(.3)
+
+try:
+    for _ in range(40):
+        try:
+            if call('isOpen') in ('false', '0'):
+                break
+        except subprocess.CalledProcessError:
+            time.sleep(.1)
+    else:
+        raise AssertionError('QML IPC did not start; inspect logs/menu-smoke.log')
+    assert is_true(call('toggle')), 'toggle must report the menu as open'
+    assert is_true(call('isOpen'))
+    time.sleep(.8)
+    assert (root / 'output/console-menu-preview.png').stat().st_size > 1000
+    # Settings: every page renders from live state, and back returns level by level.
+    call('input', 'down')
+    call('input', 'accept')
+    assert call('page') == 'settings'
+    pages = ['wifi', 'bluetooth', 'audio', 'controller', 'display', 'power', 'updates', 'system', 'account', 'about']
+    for index, name in enumerate(pages):
+        call('input', 'accept')
+        assert call('page') == name, (name, call('page'))
+        time.sleep(.4)
+        call('shot', name)
+        time.sleep(.3)
+        assert is_true(call('input', 'back'))
+        assert call('page') == 'settings'
+        call('input', 'down')
+
+    # openPage: straight to main > settings > name; back walks the real stack.
+    call('close')
+    assert call('openPage', 'nonsense') in ('false', '0') and call('isOpen') in ('false', '0')
+    # spawn-launch (offline first boot) expects exactly "true", then polls isOpen.
+    assert call('openPage', 'display') == 'true' and call('isOpen') == 'true' and call('page') == 'display'
+
+    # Display: pick a mode, apply, then keep / time out / back out of the countdown.
+    wait(lambda: call('selectedKey') == 'display-res', 'display list from the stub')
+    assert '3840 × 2160' in call('rowDump') and 'Fixture TV 55' in call('rowDump')
+    def apply_mode():
+        call('input', 'right')                       # 3840x2160 -> 2560x1440, refresh follows to 120
+        wait(lambda: '2560 × 1440' in call('rowDump') and '120 Hz' in call('rowDump'), 'draft resolution')
+        goto('display-apply'); call('input', 'accept')
+        wait(lambda: call('selectedKey') == 'display-keep', 'keep-this-display countdown')
+    apply_mode()
+    shot('display-confirm')
+    assert seam_calls('display')[-1] == ['apply', 'HDMI-A-1', '2560x1440@120', '1.5', '0'], seam_calls('display')
+    call('input', 'accept')                          # keep
+    time.sleep(2.6)
+    assert ['revert'] not in seam_calls('display'), 'keeping must not revert'
+    wait(lambda: call('selectedKey') == 'display-res', 'display page after keep')
+    apply_mode()                                     # no answer: reverts by itself
+    wait(lambda: seam_calls('display').count(['revert']) == 1, 'timed revert', timeout=5)
+    wait(lambda: call('selectedKey') == 'display-res', 'display page after revert')
+    apply_mode()
+    assert is_true(call('input', 'back')) and call('page') == 'display', 'back in the countdown only switches back'
+    wait(lambda: seam_calls('display').count(['revert']) == 2, 'revert on back')
+    assert len([c for c in seam_calls('display') if c[0] == 'apply']) == 3
+    shot('display')
+
+    # Power: timers come from the stub; each change saves through the seam.
+    assert is_true(call('openPage', 'power')) and call('page') == 'power'
+    wait(lambda: call('selectedKey') == 'power-blank', 'timers from the stub')
+    call('input', 'right')
+    wait(lambda: ['set', '10', '30'] in seam_calls('power'), 'blank timer saved')
+    goto('power-sleep'); call('input', 'left')
+    wait(lambda: ['set', '10', '15'] in seam_calls('power'), 'sleep timer saved')
+    shot('power')
+
+    # Updates and system: status files drive the rows; units start only through the seam.
+    (status_dir / 'update.json').write_text(json.dumps({'state': 'idle', 'spawn': {'current': '0.9.1', 'available': '0.9.2'},
+                                                        'point': {'current': '1.0.0', 'available': '1.1.0'}, 'system': {'pending': 12}}))
+    (status_dir / 'diagnostics.json').write_text(json.dumps({'state': 'done', 'path': '/run/media/spawn/USB/spawn-diagnostics-20261028.tar.zst', 'usb': True}))
+    assert is_true(call('openPage', 'updates')) and call('page') == 'updates'
+    wait(lambda: '0.9.2' in call('rowDump') and 'install updates' in call('rowDump'), 'update.json read')
+    assert 'spawn point  1.0.0  →  1.1.0' in call('rowDump'), call('rowDump')
+    assert call('selectedKey') == 'update-check'
+    call('input', 'accept')
+    wait(lambda: seam_calls('unit') == [['spawn-update-check.service']], 'update check unit')
+    goto('update-apply'); call('input', 'accept')
+    time.sleep(.4)
+    assert len(seam_calls('unit')) == 1 and call('pendingKey') == 'update-apply', 'install needs a second accept'
+    call('input', 'accept')
+    wait(lambda: len(seam_calls('unit')) == 2, 'update apply unit')
+    shot('updates')
+    # Finished, needs a restart: the row arms like any power action; back disarms it.
+    (status_dir / 'update.json').write_text(json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
+                                                        'point': {'current': '1.1.0'}, 'system': {'pending': 0, 'rebootRequired': True}}))
+    wait(lambda: 'restart to finish' in call('rowDump') and 'install updates' not in call('rowDump'), 'reboot-required row')
+    goto('update-restart'); call('input', 'accept')
+    assert call('pendingKey') == 'update-restart'
+    shot('updates-restart-armed')
+    call('input', 'back')
+    assert call('page') == 'updates' and call('pendingKey') == '', 'back disarms the restart'
+    assert is_true(call('input', 'back')) and call('page') == 'settings'
+    assert is_true(call('openPage', 'system')) and call('page') == 'system'
+    goto('diagnostics'); call('input', 'accept')
+    wait(lambda: len(seam_calls('unit')) == 3, 'diagnostics unit')
+    assert 'saved to the usb stick' in call('rowDump')
+    shot('system')
+    (status_dir / 'update.json').write_text(json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
+    assert is_true(call('openPage', 'updates'))
+    wait(lambda: 'checking…' in call('rowDump') and 'install updates' not in call('rowDump'), 'update.json reload')
+    assert is_true(call('openPage', 'system'))
+    # Reset: arm, confirm, choose Wi-Fi, arm, confirm. Cancelling at any step starts nothing.
+    goto('reset-console'); call('input', 'accept')
+    assert call('page') == 'system' and call('pendingKey') == 'reset-console'
+    shot('system-reset-armed')
+    call('input', 'accept')
+    assert call('page') == 'reset'
+    shot('reset')
+    goto('reset-full'); call('input', 'accept')
+    assert call('page') == 'reset-confirm' and 'wi-fi networks included' in call('rowDump')
+    goto('reset-go'); call('input', 'accept')
+    assert call('pendingKey') == 'reset-go'
+    call('input', 'back')
+    assert call('page') == 'reset-confirm' and call('pendingKey') == '', 'back disarms first'
+    call('input', 'back')
+    assert call('page') == 'reset'
+    goto('reset-keep'); call('input', 'accept')
+    assert call('page') == 'reset-confirm' and 'wi-fi networks are kept' in call('rowDump')
+    shot('reset-confirm')
+    goto('reset-go'); call('input', 'accept')
+    time.sleep(.4)
+    assert len(seam_calls('unit')) == 3, 'arming the reset must not start it'
+    shot('reset-confirm-armed')
+    call('input', 'accept')
+    wait(lambda: len(seam_calls('unit')) == 4, 'factory reset unit')
+    units = seam_calls('unit')
+    assert units == [['spawn-update-check.service'], ['spawn-update-apply.service'], ['spawn-diagnostics.service'],
+                     ['spawn-factory-reset@keep-wifi.service']], units
+    real_unit_command = json.loads(re.search(r'powerCommand: (\[.*\])', original).group(1)) + ['start']
+    assert real_unit_command + units[-1] == ['/usr/bin/systemctl', 'start', 'spawn-factory-reset@keep-wifi.service']
+
+    # Controller: battery, automatic switching, rumble, game profiles (all over the fake broker).
+    broker_say('battery Fixture Pad\t80\t0'); broker_say('battery Spare Pad\t-1\t1'); broker_say('gamemode auto\t0')
+    assert is_true(call('openPage', 'controller'))
+    wait(lambda: 'Fixture Pad  80%' in call('rowDump') and 'Spare Pad  level unknown · charging' in call('rowDump'), 'battery rows')
+    goto('automode'); call('input', 'accept')
+    goto('rumble'); call('input', 'accept')
+    wait(lambda: 'automode 0' in received and 'rumble 0' in received, 'automode / rumble lines')
+    shot('controller-full')
+    goto('controller-games'); call('input', 'accept')
+    assert call('page') == 'controller-games'
+    wait(lambda: 'platformer (wasd)' in call('rowDump') and 'loading' not in call('rowDump'), 'profiles reply')
+    assert 'profiles?' in received
+    goto('profile'); call('input', 'accept')
+    goto('profile-auto'); call('input', 'accept')
+    wait(lambda: 'profile wasd-platformer' in received and 'profile auto' in received, 'profile lines')
+    assert received.index('profile wasd-platformer') < received.index('profile auto')
+    goto('profile'); call('input', 'down')
+    goto('profile'); call('input', 'accept')           # pin twin stick, show the pinned state
+    wait(lambda: 'profile twin-stick' in received, 'second profile pin')
+    assert 'pinned only' in call('rowDump'), 'a profile with match null is pin-only'
+    shot('controller-games')
+    # gamemode: 1 means game mode; the overlay follows it.
+    broker_say('gamemode auto\t1')
+    assert is_true(call('openPage', 'wifi')) and is_true(call('input', 'back'))
+    wait(lambda: 'game mode' in call('rowDump'), 'game mode from the gamemode line')
+    broker_say('gamemode manual\t0')
+    wait(lambda: 'mouse mode' in call('rowDump'), 'mouse mode from the gamemode line')
+
+    # Quick panel: toggled and driven only by broker lines; reports visibility back.
+    call('close')
+    broker_say('quick toggle')
+    wait(lambda: is_true(call('isQuickOpen')) and 'quick 1' in received, 'quick panel open')
+    assert call('quickKey') == 'q-volume'
+    broker_say('quick right')
+    wait(lambda: json.loads(call('volumes')) == [0.55], 'volume through its seam')
+    assert 'Fixture Pad  80%' in call('quickDump')
+    goto('mouse-mode', quick=True)
+    broker_say('quick accept')
+    wait(lambda: 'mouse 0' in received, 'mode toggle from the quick panel')
+    time.sleep(.3); call('quickShot'); time.sleep(.4)
+    goto('q-menu', quick=True)
+    broker_say('quick accept')
+    wait(lambda: is_true(call('isOpen')) and call('isQuickOpen') in ('false', '0'), 'full menu from quick panel')
+    assert call('page') == 'main' and received[-1] == 'quick 0', received[-3:]
+    broker_say('quick toggle')                           # menu open: the panel stays shut
+    time.sleep(.3)
+    assert call('isQuickOpen') in ('false', '0')
+    call('close')
+    broker_say('quick toggle'); wait(lambda: is_true(call('isQuickOpen')), 'reopen')
+    broker_say('quick back'); wait(lambda: call('isQuickOpen') in ('false', '0'), 'back closes')
+    broker_say('quick toggle'); wait(lambda: is_true(call('isQuickOpen')), 'reopen')
+    goto('q-wifi', quick=True); broker_say('quick accept')
+    wait(lambda: call('page') == 'wifi' and call('isQuickOpen') in ('false', '0'), 'wi-fi from the quick panel')
+    assert received.count('quick 1') == 3 and received.count('quick 0') >= 3
+
+    # Toasts: low battery from the broker, notify over IPC.
+    call('close')
+    broker_say('lowbattery Fixture Pad\t12')
+    wait(lambda: 'battery low' in call('toast'), 'low-battery toast')
+    time.sleep(.3); call('toastShot', 'toast-lowbattery'); time.sleep(.4)
+    call('notify', 'connected. starting spawn…')
+    assert call('toast') == 'connected. starting spawn…'
+
+    # Back to settings for the keyboard checks below.
+    assert is_true(call('openPage', 'wifi')) and is_true(call('input', 'back')) and call('page') == 'settings'
+    # On-screen keyboard: D-pad to a letter, type it, shift, delete; never joins.
+    call('osk')
+    assert call('page') == 'password'
+    for key in ['accept', 'right', 'accept', 'down', 'accept']:
+        call('input', key)
+    assert call('typed') == 'qws', call('typed')
+    time.sleep(.3)
+    call('shot', 'password')
+    time.sleep(.3)
+    assert is_true(call('input', 'back')) and call('page') == 'settings' and call('typed') == ''
+    call('shot', 'settings')
+    time.sleep(.3)
+    call('kb')
+    time.sleep(.5)
+    call('kbShot', 'keyboard')
+    time.sleep(.4)
+    # Controller keys arrive from the broker; the overlay answers with keys to type
+    # (input method connected but not ready, so keys fall back to the broker).
+    assert 'hello' in received and 'osk 1' in received, received
+    assert 'ime hello' in ime.received, ime.received
+    for line in ['osk press', 'osk right', 'osk shift', 'osk press', 'osk backspace', 'osk close']:
+        broker_say(line); time.sleep(.15)
+    time.sleep(.3)
+    typed = [l for l in received if l.startswith('key ')]
+    assert typed == ['key q', 'key W', 'key backspace'], received
+    assert received[-1] == 'osk 0', received
+    assert not [l for l in ime.received if l != 'ime hello'], ime.received
+    assert is_true(call('input', 'back')) and call('page') == 'main'
+    for name in pages + ['settings', 'password', 'keyboard', 'display-confirm', 'system-reset-armed', 'reset', 'reset-confirm',
+                         'reset-confirm-armed', 'controller-full', 'controller-games', 'quick-panel', 'toast-lowbattery']:
+        assert (shots / f'{name}.png').stat().st_size > 1000, name
+    # Back at main with settings selected; one more down reaches restart.
+    call('input', 'down')
+    call('input', 'accept')
+    assert not record.exists(), 'first click must only arm confirmation'
+    call('input', 'back')
+    call('input', 'accept')
+    assert not record.exists(), 'back must cancel confirmation'
+    call('input', 'accept')
+    for _ in range(20):
+        if record.exists(): break
+        time.sleep(.1)
+    assert record.read_text() == 'reboot'
+    call('input', 'down')
+    call('input', 'accept')
+    call('input', 'accept')
+    time.sleep(.3)
+    assert record.read_text() == 'poweroff'
+    # Confirming clears the armed state, so back now closes the menu.
+    call('input', 'accept')
+    assert is_true(call('input', 'back')), 'back after arming only cancels the confirmation'
+    assert call('input', 'back') in ('false', '0'), 'input must report the menu as closed'
+
+    # Input method: a focused field opens the keyboard (digits layer for a pin),
+    # keys commit through ime.sock, and leaving the field closes it again.
+    ime.say('ime ready 1')
+    ime.say('ime show pin')
+    wait(lambda: is_true(call('kbOpen')) and received[-1] == 'osk 1', 'keyboard opened by a field')
+    assert call('kbLayer') == 'symbols'
+    before = len([l for l in received if l.startswith('key ')])
+    for line in ['osk press', 'osk right', 'osk press', 'osk backspace', 'osk enter']:
+        broker_say(line); time.sleep(.15)
+    wait(lambda: ime.received[-4:] == ['ime commit 1', 'ime commit 2', 'ime key backspace', 'ime key enter'], 'ime commits')
+    assert len([l for l in received if l.startswith('key ')]) == before, 'no broker keys while the input method is ready'
+    time.sleep(.2); call('kbShot', 'keyboard-ime-pin'); time.sleep(.4)
+    assert (shots / 'keyboard-ime-pin.png').stat().st_size > 1000
+    ime.say('ime hide')
+    wait(lambda: call('kbOpen') in ('false', '0') and received[-1] == 'osk 0', 'keyboard closed with the field')
+    # A keyboard opened by hand (Y) stays open when a field goes away.
+    broker_say('osk toggle'); wait(lambda: is_true(call('kbOpen')), 'manual keyboard')
+    ime.say('ime show text'); time.sleep(.2); ime.say('ime hide'); time.sleep(.3)
+    assert is_true(call('kbOpen')), 'hide must not close a hand-opened keyboard'
+    broker_say('osk close'); wait(lambda: call('kbOpen') in ('false', '0'), 'manual close')
+    # The menu holds keyboard focus, so a field shown under it is ignored.
+    call('open'); ime.say('ime show text'); time.sleep(.3)
+    assert call('kbOpen') in ('false', '0')
+    call('close')
+
+    # Nothing reached a seam except what the test drove.
+    assert {c[0] for c in seam_calls('display')} <= {'list', 'apply', 'revert'}
+    assert {c[0] for c in seam_calls('power')} <= {'get', 'set'}
+    errors = [l for l in (root / 'logs/menu-smoke.log').read_text().splitlines()
+              if any(s in l for s in ('TypeError', 'ReferenceError', 'is not a function', 'is not defined', 'Unable to assign', 'Cannot assign'))]
+    assert not errors, errors
+    assert call('isOpen') in ('false', '0')
+    assert is_true(call('open')) and call('close') in ('false', '0')
+    broker.close(); ime.close()
+    print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
+          'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), diagnostics/status files, '
+          'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
+          'low-battery toast, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
+finally:
+    process.terminate()
+    try: process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill(); process.wait()
+    log.close()

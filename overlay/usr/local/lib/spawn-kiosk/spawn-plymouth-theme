@@ -1,0 +1,11 @@
+#!/bin/bash
+# Select the Spawn Point Plymouth theme, keeping any other plymouthd settings.
+set -euo pipefail
+conf=/etc/plymouth/plymouthd.conf
+[[ -d /usr/share/plymouth/themes/spawn-point ]] || exit 0
+if grep -q '^Theme=' "$conf" 2>/dev/null; then
+  sed -i 's/^Theme=.*/Theme=spawn-point/' "$conf"
+else
+  install -d /etc/plymouth
+  printf '[Daemon]\nTheme=spawn-point\n' >"$conf"
+fi

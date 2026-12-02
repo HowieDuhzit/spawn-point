@@ -1,0 +1,40 @@
+{
+  "URLBlocklist": [
+    "*",
+    "file://*",
+    "chrome://*",
+    "chrome-untrusted://*",
+    "devtools://*",
+    "javascript://*"
+  ],
+  "URLAllowlist": [
+    "accounts.google.com",
+    "accounts.youtube.com",
+    "spawn.co",
+    "localhost",
+    "127.0.0.1",
+    "fbatattkftnlxclfnuew.supabase.co"
+  ],
+  "AutoLaunchProtocolsFromOrigins": [
+    {
+      "protocol": "spawn",
+      "allowed_origins": [
+        "https://www.spawn.co",
+        "https://spawn.co"
+      ]
+    }
+  ],
+  "DeveloperToolsAvailability": 2,
+  "DownloadRestrictions": 3,
+  "AllowFileSelectionDialogs": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "PasswordManagerEnabled": false,
+  "IncognitoModeAvailability": 1,
+  "BrowserGuestModeEnabled": false,
+  "BrowserAddPersonEnabled": false,
+  "ExtensionInstallBlocklist": [
+    "*"
+  ],
+  "DefaultBrowserSettingEnabled": false
+}

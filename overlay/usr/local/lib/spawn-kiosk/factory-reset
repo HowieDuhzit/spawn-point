@@ -1,0 +1,21 @@
+#!/usr/bin/python3 -IB
+"""Spawn Point factory reset: factory-reset keep-wifi|full (root, via its unit).
+
+Thin entry point; the implementation (and its single command seam) lives in
+spawn-update next to this file, so reset and update rollback share one
+root-swap path. See spawn-update's docstring.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.realpath(__file__))
+loader = importlib.machinery.SourceFileLoader('spawn_update', os.path.join(here, 'spawn-update'))
+spec = importlib.util.spec_from_loader('spawn_update', loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+if len(sys.argv) == 2 and sys.argv[1] == '--finish':
+    sys.exit(module.main(['finish']))
+sys.exit(module.main(['factory-reset', *sys.argv[1:]]))
