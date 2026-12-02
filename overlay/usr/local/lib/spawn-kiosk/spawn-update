@@ -344,7 +344,7 @@ def check_tree(tree, expected_version):
 
 
 def fix_ownership(tree):
-    """root:root throughout; chrome-sandbox setuid root like configure-target.sh."""
+    """root:root throughout, world-readable; chrome-sandbox setuid root like configure-target.sh."""
     for item in ('chrome-sandbox', 'spawn-desktop', 'AppRun'):
         if os.path.islink(os.path.join(tree, item)):
             raise RuntimeError(f'release {item} is a symlink')
@@ -353,8 +353,11 @@ def fix_ownership(tree):
             if not SEAM.test:
                 os.lchown(name, 0, 0)
             if not os.path.islink(name):
-                mode = os.lstat(name).st_mode & 0o7777
-                os.chmod(name, mode & ~0o7022)  # no group/other write, no stray setuid
+                # No group/other write and no stray setuid, but readable by the
+                # kiosk user: AppImage extraction can leave directories 0700,
+                # which prepare.py also opens up for the ISO payload.
+                mode = os.lstat(name).st_mode & 0o7777 & ~0o7022
+                os.chmod(name, mode | (0o755 if os.path.isdir(name) else 0o444))
     os.chmod(os.path.join(tree, 'chrome-sandbox'), 0o4755)
     for exe in ('spawn-desktop', 'spawn-desktop-bin', 'AppRun'):
         if os.path.isfile(os.path.join(tree, exe)) and not os.path.islink(os.path.join(tree, exe)):

@@ -202,6 +202,8 @@ open(r + '/chrome-sandbox', 'w').write('sandbox\\n')
 open(r + '/AppRun', 'w').write('#!/bin/sh\\n')
 open(r + '/spawn-desktop.desktop', 'w').write('[Desktop Entry]\\nStartupWMClass=Spawn\\n')
 {"open(r + '/resources/package-type', 'w').write('pacman')" if package_type else ''}
+os.chmod(r + '/resources', 0o700)  # real AppImage extraction can leave directories 0700
+os.chmod(r, 0o700)
 ''')
     path.chmod(0o755)
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -464,6 +466,8 @@ try:
     assert st['spawn']['available'] == '0.7.50' and st['spawn']['staged'] is True, st
     new = w.sys / 'opt/spawn.new'
     assert mode(new / 'chrome-sandbox') == 0o4755 and mode(new / 'spawn-desktop') == 0o755
+    assert mode(new) == 0o755 and mode(new / 'resources') == 0o755 and mode(new / 'resources/app.asar') & 0o444 == 0o444, \
+        'the kiosk user must be able to read the new release'
     priv = [c['args'] for c in w.calls('setpriv') if '--reuid=65534' in c['args']][-1]
     assert priv[:4] == ['--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs'], priv
     # OS updates/rollbacks must never erase the kiosk profile or browser caches.
