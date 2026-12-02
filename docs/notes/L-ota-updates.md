@@ -88,9 +88,32 @@ Overlay files must stay under `POINT_PREFIXES` in `spawn-update`. The build refu
 - Spawn Point bundles are rejected when they are unsigned, altered, out of area, contain a symlink or a `..` path, are setuid, or don't match their version.
 - Install, removal of dropped files and the hook all run inside one snapshot.
 - Older releases are refused, and a rollback holds the release.
-- Mutation checks: removing the signature check or the area check makes the test fail.
+- The status stays correct when pacman fails after Spawn Point installed.
+- Pinned in tests:
+  - pacman runs with the Omarchy marker and pulls the keyring first;
+  - `--machine` is never used, and the kiosk user manager is reached as that user;
+  - an extracted 0700 tree is opened up.
+- Mutation checks: removing the signature check, the area check, or the permission fix each makes the test fail.
 - `menu_smoke` covers the Updates page and the arming of the restart.
+- `links_test` covers the launcher adopting a relaunched Spawn, `--stop`, and warm hand-off to a relaunched copy.
 - Signatures from `make-ota.py` verify with real minisign 0.12, run in a container, and a tampered manifest fails.
-- A real bundle passes the console's own `check_point_tree`.
 
-**Not yet verified:** a real install on hardware, meaning a pull from GitHub, the minisign binary on the target, `daemon-reload`, the reboot and health rollback on a real btrfs/Limine system.
+**Verified end to end in the VM** (2026-12-02), on an install from the ISO against the live GitHub channel and Spawn's live feed:
+- **Check:** the channel was fetched, its signature verified by the console's own minisign, and the release reported as up to date. Spawn 0.7.123 was downloaded from the official feed, matched its SHA-512, was extracted as `nobody`, and was staged.
+- **Spawn Point:** releases 1.0.1 → 1.0.2 → 1.0.3 → 1.0.4 were pulled and installed. In each case the release that fixed a bug was delivered by the updater that still had that bug.
+- **System:** 11 packages were upgraded under a snapper pre/post pair.
+- **Restart and health:** after the restart, the boot-health check reported "update verified" and removed its marker.
+- **Spawn 0.7.123:** swapped in and stayed up after relaunching itself onto software rendering, with 0 unit restarts.
+
+That run found three bugs in the original Spawn updater. All three are fixed in 1.0.2–1.0.4:
+1. **The probe couldn't reach the kiosk user's systemd.** `systemctl --user --machine=spawn@.host` needs systemd-machined, which isn't running on the image. Every new Spawn was reverted, and every boot after a system update would have rolled back.
+2. **An OTA-installed Spawn was unreadable.** AppImage extraction left `/opt/spawn` at mode 0700, so the kiosk user couldn't open it.
+3. **pacman was blocked.** Omarchy's pacman guard refuses a bare `-Syu`. Upgrades now carry `OMARCHY_UPDATE_PACMAN=1`, the marker `omarchy-update-pacman` uses, and refresh the keyring first. `omarchy migrate` (desktop-user migrations) is deliberately not run: the kiosk doesn't use Omarchy's desktop config.
+
+It also found an interaction between Spawn and our unit. Spawn's `app.relaunch()` moves the relaunched copy into its own scope, outside `spawn-app.service`. `spawn-launch` now adopts and waits on that copy, and the unit's stop also stops those scopes.
+
+**Not yet verified:** a real install on hardware, with a real GPU, real Wi-Fi and a full health rollback on real hardware. In the VM, the rollback path is covered by `lifecycle_test`, not by a real failed boot.
+
+## CI
+
+The `build-iso` workflow is **disabled** on GitHub until a self-hosted runner exists; otherwise every tag would leave a job queued. Releases are published from the build machine with `make-ota.py build` and `gh release create`, as above.

@@ -33,3 +33,15 @@ The rebuilt ISO subsequently booted via UEFI to the Spawn Point installer splash
 The current `output/spawn-point.iso` has SHA-256 `ca3b7e8c1ed8793fa8fb65b8a817653f0ff3e63fdf2b3786868923199d6ecb8a`. The package builder finished, the checksum passed, and 20 critical embedded files match the prepared profile. A clean UEFI QEMU installation rebooted directly into native Spawn. Evidence: `tests/kiosk-vm/work/runs/20261201-123731/success-install-first-boot.png` and `logs/signin-fresh-install.log`.
 
 The account flow reached Google's credential screen from Spawn's sign-in sheet. Cancel and an unauthenticated `spawn://` return closed the browser pane. A signed-in Google session still requires owner testing. Synthetic audio capture, output switching, recorder timeout, button delivery, cache preservation and HTTP recovery passed. Physical graphics, controller axes, actual voice with a headset and multiplayer rejoin remain unverified. See `docs/notes/J-native-health-acceptance.md` and `docs/notes/K-native-signin.md`.
+
+## Over-the-air updates — 2026-12-02
+
+Repository: https://github.com/HowieDuhzit/spawn-point. Spawn Point OTA releases v1.0.0–v1.0.4 are published as signed GitHub releases.
+
+A VM installed from the ISO and pointed at the live channel did the following:
+- pulled, verified and installed each Spawn Point release, three of which fixed bugs this run exposed in the updater;
+- upgraded system packages under snapper;
+- restarted, and passed the boot-health check;
+- installed Spawn 0.7.123 from Spawn's official feed.
+
+Details: docs/notes/L-ota-updates.md.
