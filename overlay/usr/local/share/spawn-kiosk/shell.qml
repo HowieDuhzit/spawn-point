@@ -69,6 +69,7 @@ ShellRoot {
     // Blank and sleep timers: get, set.
     readonly property var powerHelper: ["/usr/local/lib/spawn-kiosk/spawn-power"]
     readonly property var microphoneHelper: ["/usr/local/lib/spawn-kiosk/spawn-microphone"]
+    readonly property var voiceHelper: ["/usr/local/lib/spawn-kiosk/spawn-voice-switch"]
     readonly property var accountHelper: ["/usr/local/bin/spawn-account"]
     property var accountState: ({ phase: "idle", browser_open: false })
     function refreshAccount(): void { if (!accountPoll.running) accountPoll.running = true; }
@@ -82,7 +83,7 @@ ShellRoot {
     // Where the root helpers write their status JSON (read only).
     readonly property string statusDir: "/run/spawn-point"
     readonly property int displayConfirmSeconds: 15
-    readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service",
+    readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service", "spawn-voice-setup.service",
         "spawn-diagnostics.service", "spawn-factory-reset@keep-wifi.service", "spawn-factory-reset@full.service"]
     // Output volume: the only writer of the sink's volume and mute.
     function setVolume(node, value: real, unmute: bool): void {
@@ -427,6 +428,53 @@ ShellRoot {
     readonly property bool updateNeedsRestart: !!updateStatus && !!(updateStatus.system || {}).rebootRequired && !busyState(updateStatus)
     // Over Spawn, without opening anything: the console found or finished updates.
     onUpdateAvailableChanged: if (updateAvailable) showToast("updates ready · press guide to install")
+
+    // ---- voice prompts ("Hey Savi", spawn-voice) ----------------------------
+    // On while ~/.config/spawn-point/voice-on exists (spawn-voice-switch);
+    // spawn-voice.service only starts then. The daemon reports its latest event in voice.json. A console
+    // missing the packages or model gets them from spawn-voice-setup.service.
+    property bool voiceOn: false
+    property string voiceWake: ""  // wake-word id; "" is the default
+    readonly property var wakeWords: readJson(wakeWordsFile) || { default: "", wake_words: [] }
+    readonly property string voiceWakeId: voiceWake || wakeWords.default
+    function voiceSay(): string {
+        const w = wakeWords.wake_words.find(x => x.id === voiceWakeId);
+        return w ? w.say : "hey savi";
+    }
+    function setVoiceWake(id: string): void {
+        voiceWake = id;
+        voiceWakeJob.command = root.voiceHelper.concat(["wake", id]);
+        voiceWakeJob.running = true;
+    }
+    property bool voiceSetupStarted: false
+    readonly property var voiceStatus: readJson(voiceFile)
+    readonly property var voiceSetup: readJson(voiceSetupFile)
+    function voiceDetail(): string {
+        const v = voiceStatus || {}, s = voiceSetup || {};
+        if (!voiceOn) return "off · the microphone is only used for voice while this is on";
+        if (s.state === "working") return s.message || "setting up voice prompts…";
+        if (s.state === "failed" && v.code === "setup") return s.message || "voice setup failed. try again.";
+        if (v.event === "holding") return "talking to spawn…";
+        if (v.event === "listening" || v.event === "released" || v.event === "wake") return "listening for \"" + voiceSay() + "\"";
+        if (v.event === "error" && v.code === "mic") return "no microphone. pick one under microphone above.";
+        if (v.event === "error" && v.code === "setup") return "setting up voice prompts…";
+        if (v.event === "error") return v.message || "voice prompts hit a problem";
+        return "starting…";
+    }
+    function setVoice(on: bool): void {
+        voiceOn = on; voiceSetupStarted = false;
+        voiceJob.command = root.voiceHelper.concat([on ? "on" : "off"]);
+        voiceJob.running = true;
+    }
+    // Each event the daemon writes carries its time, so every new one lands here.
+    onVoiceStatusChanged: {
+        const v = voiceStatus || {};
+        if (v.event === "holding") showToast("listening · talk to spawn");
+        // Packages or model missing: fetch them once per switch-on.
+        if (voiceOn && v.event === "error" && v.code === "setup" && !voiceSetupStarted)
+            voiceSetupStarted = startUnit("spawn-voice-setup.service", "setting up voice prompts…");
+    }
+    onVoiceSetupChanged: if (voiceOn && voiceSetupStarted && voiceSetup && voiceSetup.state === "ready") setVoice(true)
     onUpdateNeedsRestartChanged: if (updateNeedsRestart) showToast("updates installed · press guide to restart")
     function updateSummary(): string {
         const u = updateStatus;
@@ -488,6 +536,26 @@ ShellRoot {
     // check on a real console. Re-reading it is cheap, and an unchanged file
     // changes nothing (no repeated notices).
     Timer { interval: 5000; repeat: true; running: true; onTriggered: updateFile.reload() }
+    FileView { id: voiceFile; path: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/0") + "/spawn-point/voice.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    FileView { id: voiceSetupFile; path: root.statusDir + "/voice-setup.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    // Both are replaced atomically (see update.json above).
+    Timer { interval: 2000; repeat: true; running: root.voiceOn; onTriggered: { voiceFile.reload(); voiceSetupFile.reload(); } }
+    Process {
+        id: voiceJob
+        onExited: (code, status) => { if (code !== 0 && root.voiceOn) root.errorText = "voice prompts didn't start. try again."; }
+    }
+    Process {
+        id: voiceWakeJob
+        onExited: (code, status) => { if (code !== 0) root.errorText = "couldn't change the wake word. try again."; }
+    }
+    FileView { id: wakeWordsFile; path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"; blockLoading: true; printErrors: false }
+    Process {
+        id: voiceProbe
+        stdout: StdioCollector { onStreamFinished: {
+            try { const st = JSON.parse(this.text); root.voiceOn = st.on === true; root.voiceWake = st.wake || ""; } catch (e) { }
+        } }
+        Component.onCompleted: { voiceProbe.command = root.voiceHelper.concat(["state"]); voiceProbe.running = true; }
+    }
     FileView { id: diagnosticsFile; path: root.statusDir + "/diagnostics.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
     FileView { id: resetFile; path: root.statusDir + "/factory-reset.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
     property bool resetKeepWifi: true
@@ -576,6 +644,12 @@ ShellRoot {
             r.push({ key: "mic-record", label: "record microphone test", kind: "nav", detail: "4 seconds · speak after selecting" });
             r.push({ key: "mic-play", label: "play test through selected output", kind: "nav" });
             r.push({ key: "mic-clear", label: "delete test recording", kind: "nav" });
+            r.push({ kind: "section", label: "voice" });
+            r.push({ key: "voice", label: "voice prompts", kind: "toggle", value: voiceOn, detail: "say \"" + voiceSay() + "\", then talk" });
+            if (wakeWords.wake_words.length)
+                r.push({ key: "voice-wake", label: "wake word", kind: "cycle", options: wakeWords.wake_words.map(w => w.id),
+                         value: voiceWakeId, display: "\"" + voiceSay() + "\"" });
+            r.push({ kind: "info", label: voiceDetail() });
 
         } else if (page === "controller") {
             if (!broker.connected) r.push({ kind: "info", label: "the controller service isn't running. the controller still drives this menu." });
@@ -772,6 +846,7 @@ ShellRoot {
         case "sink": Pipewire.preferredDefaultAudioSink = row.node; return;
         case "source": Pipewire.preferredDefaultAudioSource = row.node; return;
         case "out-volume": case "in-volume": adjust(row, 1); return;
+        case "voice": setVoice(!voiceOn); return;
         case "mic-record": case "mic-play": case "mic-clear":
             if (micTest.running) return;
             statusText = row.key === "mic-record" ? "recording for four seconds. speak now…" : row.key === "mic-play" ? "playing through your selected output…" : "deleting sample…";
@@ -796,7 +871,8 @@ ShellRoot {
         if (!opts.length) return;
         const i = opts.indexOf(row.value);
         const next = opts[i < 0 ? 0 : (i + dir + opts.length) % opts.length];
-        if (row.key.indexOf("power-") === 0) setPowerField(row.field, next);
+        if (row.key === "voice-wake") setVoiceWake(next);
+        else if (row.key.indexOf("power-") === 0) setPowerField(row.field, next);
         else setDraft(row.field, next);
     }
     function adjust(row, dir: int): void {

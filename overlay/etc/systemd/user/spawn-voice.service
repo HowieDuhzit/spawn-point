@@ -1,0 +1,12 @@
+[Unit]
+Description=Spawn voice prompts ("Hey Savi")
+After=spawn-console.service pipewire.service
+# On only while the owner has it on (Settings -> Audio -> voice prompts).
+ConditionPathExists=%h/.config/spawn-point/voice-on
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-voice
+Restart=on-failure
+RestartSec=3
+# Exit 2: packages or model missing. Stay stopped until voice setup runs.
+RestartPreventExitStatus=2

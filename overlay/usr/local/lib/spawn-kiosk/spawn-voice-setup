@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Voice prompts setup. Runs as root from spawn-voice-setup.service.
+
+Consoles installed from the ISO already have everything; this fills in what a
+console that got voice prompts over the air is missing:
+  - the vosk-api and python-webrtcvad packages (pacman -S --needed, from the
+    sync database the last system update left; never a partial -Sy);
+  - the wake-word model, downloaded from the URL pinned in model.json and
+    checked against its pinned SHA-256 before it is unpacked into
+    /opt/spawn-voice/model.
+Progress goes to /run/spawn-point/voice-setup.json: {state, message, time}
+with state working, ready or failed.
+"""
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+PIN = pathlib.Path('/usr/local/share/spawn-kiosk/voice/model.json')
+MODEL = pathlib.Path('/opt/spawn-voice/model')
+STATUS = pathlib.Path('/run/spawn-point/voice-setup.json')
+MAX_BYTES = 100_000_000
+
+
+def status(state, message):
+    STATUS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATUS.with_name('.voice-setup.json')
+    tmp.write_text(json.dumps({'state': state, 'message': message, 'time': time.time()}))
+    tmp.chmod(0o644)
+    os.replace(tmp, STATUS)
+
+
+def missing_packages(packages):
+    return [p for p in packages if subprocess.run(['/usr/bin/pacman', '-Q', p], capture_output=True).returncode]
+
+
+def install_packages(packages):
+    status('working', 'installing voice packages')
+    env = {**os.environ, 'OMARCHY_UPDATE_PACMAN': '1'}
+    result = subprocess.run(['/usr/bin/pacman', '-S', '--needed', '--noconfirm', *packages],
+                            env=env, capture_output=True, text=True, timeout=1800)
+    if result.returncode:
+        raise RuntimeError('could not install the voice packages. install system updates, then try again.')
+
+
+def install_model(pin):
+    status('working', 'downloading the voice model (40 MB)')
+    with tempfile.TemporaryDirectory(dir='/opt') as tmp:
+        archive = pathlib.Path(tmp) / 'model.zip'
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(pin['url'], timeout=60) as response, archive.open('wb') as out:
+            total = 0
+            while chunk := response.read(1 << 20):
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise RuntimeError('the voice model download is larger than expected')
+                digest.update(chunk)
+                out.write(chunk)
+        if digest.hexdigest() != pin['sha256']:
+            raise RuntimeError('the voice model download did not match its checksum')
+        status('working', 'unpacking the voice model')
+        prefix = pin['name'] + '/'
+        with zipfile.ZipFile(archive) as z:
+            for member in z.namelist():
+                parts = pathlib.PurePosixPath(member).parts
+                if not member.startswith(prefix) or '..' in parts or member.startswith('/'):
+                    raise RuntimeError('unexpected file in the voice model archive')
+            z.extractall(tmp)
+        unpacked = pathlib.Path(tmp) / pin['name']
+        for item in [unpacked, *unpacked.rglob('*')]:
+            item.chmod(0o755 if item.is_dir() else 0o644)
+        MODEL.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if MODEL.exists():
+            shutil.rmtree(MODEL)
+        unpacked.rename(MODEL)
+
+
+def main():
+    pin = json.loads(PIN.read_text())
+    try:
+        if packages := missing_packages(pin['packages']):
+            install_packages(packages)
+        if not (MODEL / 'conf/model.conf').is_file():
+            install_model(pin)
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as e:
+        status('failed', str(e) if isinstance(e, RuntimeError) else f'voice setup failed: {e}')
+        return 1
+    status('ready', 'voice prompts are ready')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

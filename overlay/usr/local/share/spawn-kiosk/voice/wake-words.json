@@ -1,0 +1,16 @@
+{
+  "default": "hey-savi",
+  "common_decoys": ["hey", "hey there", "hey you", "hi", "hello", "okay", "say", "see", "happy"],
+  "wake_words": [
+    {"id": "hey-savi", "say": "hey savi", "hear": ["hey savi", "hey savvy", "hey savy"],
+     "decoys": ["hey siri", "hey sammy", "hey stevie", "hey sophie", "hey sally", "heavy", "save", "savings", "safety", "navy", "daisy"]},
+    {"id": "hey-spawn", "say": "hey spawn", "hear": ["hey spawn"],
+     "decoys": ["hey john", "hey sean", "hey shawn", "hey dawn", "hey son", "hey spoon", "spawn", "spawned", "prawn", "pawn", "yawn"]},
+    {"id": "okay-spawn", "say": "okay spawn", "hear": ["okay spawn", "ok spawn"],
+     "decoys": ["ok", "okay john", "okay then", "spawn", "spawned", "pawn", "yawn"]},
+    {"id": "hey-computer", "say": "hey computer", "hear": ["hey computer"],
+     "decoys": ["computer", "computers", "compute", "hey commuter"]},
+    {"id": "hey-buddy", "say": "hey buddy", "hear": ["hey buddy"],
+     "decoys": ["buddy", "hey body", "hey bud", "hey bobby", "hey betty"]}
+  ]
+}

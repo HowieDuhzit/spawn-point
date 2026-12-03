@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Voice prompts on/off and the wake word, for the kiosk user (the console
+# overlay's only seam for them). On is a flag in ~/.config/spawn-point, so it
+# survives restarts and a factory reset turns it off; spawn-voice.service
+# starts only while it exists. The wake word is an id from wake-words.json.
+set -euo pipefail
+dir="$HOME/.config/spawn-point"
+flag="$dir/voice-on" wake="$dir/voice-wake"
+words=/usr/local/share/spawn-kiosk/voice/wake-words.json
+case "${1:-}" in
+  on) mkdir -p "$dir"; touch "$flag"; systemctl --user restart spawn-voice.service ;;
+  off) rm -f "$flag"; systemctl --user stop spawn-voice.service ;;
+  wake)
+    id="${2:-}"
+    [[ $id =~ ^[a-z0-9-]{1,32}$ ]] && grep -q "\"id\": \"$id\"" "$words" || { echo "unknown wake word: $id" >&2; exit 2; }
+    mkdir -p "$dir"; printf '%s\n' "$id" >"$wake"
+    if [[ -e $flag ]]; then systemctl --user restart spawn-voice.service; fi ;;
+  state)
+    id=$(cat "$wake" 2>/dev/null || true)
+    printf '{"on": %s, "wake": "%s"}\n' "$([[ -e $flag ]] && echo true || echo false)" "${id//[^a-z0-9-]/}" ;;
+  *) echo "usage: spawn-voice-switch on|off|wake ID|state" >&2; exit 2 ;;
+esac

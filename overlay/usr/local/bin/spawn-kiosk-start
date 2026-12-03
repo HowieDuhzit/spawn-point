@@ -3,6 +3,7 @@ set -euo pipefail
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service
-# The overlay, controller broker, input method, idle monitor and Spawn itself.
+# The overlay, controller broker, input method, idle monitor, voice prompts
+# (only when switched on) and Spawn itself.
 # spawn-ime exits cleanly (and stays stopped) if the compositor lacks input-method-v2.
-systemctl --user restart spawn-console.service spawn-gamepad.service spawn-ime.service spawn-idle.service spawn-app.service
+systemctl --user restart spawn-console.service spawn-gamepad.service spawn-ime.service spawn-idle.service spawn-voice.service spawn-app.service

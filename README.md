@@ -44,6 +44,10 @@ It takes a few minutes. When it says **Reboot Now**, press **A** and remove the 
 
 The menu also has **Settings** for Wi-Fi, Bluetooth, audio, the controller, the display, sleep, your Spawn account, updates, and resetting the console.
 
+### Talk to Spawn
+
+Turn on **Settings → Audio → voice prompts**, then say **"Hey Savi"** and describe what you want. Prefer a different wake word? Change **wake word** just below it: "hey savi", "hey spawn", "okay spawn", "hey computer" or "hey buddy". Spawn Point holds Spawn's talk button while you speak and lets go when you stop. Listening for "Hey Savi" happens entirely on the console and nothing is recorded or sent until you say it; after that, Spawn hears you exactly as if you had held its talk button. The microphone is only used for this while the setting is on. It needs a microphone (a USB mic, a headset, or one paired over Bluetooth).
+
 ## Updates
 
 Spawn Point checks for updates every few hours: Spawn itself, Spawn Point and the system. When some are ready, a notice appears and the menu shows **install updates**. They also install by themselves on Sunday mornings. If the console fails to start after an update, it rolls itself back.

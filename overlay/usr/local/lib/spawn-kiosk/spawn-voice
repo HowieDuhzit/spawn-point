@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Voice prompts: say the wake word ("Hey Savi" by default) and talk to Spawn.
+
+The core of Hey Savi! (github.com/HowieDuhzit/HeySavi) for the console. An
+offline Vosk grammar listens to the default microphone only for the wake
+phrase the owner picked (voice/wake-words.json, choice in
+~/.config/spawn-point/voice-wake); then Spawn is focused and Tab (Spawn's push-to-talk) is held until
+webrtcvad stops hearing speech. No audio is stored or sent anywhere.
+
+Runs as the kiosk user (spawn-voice.service) only while the owner has it on.
+Each event is one JSON line on stdout and the latest one is also written to
+$XDG_RUNTIME_DIR/spawn-point/voice.json for the console overlay.
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+MODEL = '/opt/spawn-voice/model'
+WAKE_WORDS = '/usr/local/share/spawn-kiosk/voice/wake-words.json'
+RATE = 16000
+FRAME_MS = 30
+FRAME_BYTES = RATE * FRAME_MS // 1000 * 2  # s16le mono
+SPAWN_CLASSES = ('Spawn', 'spawn-desktop')
+SELECTOR = 'class:^(Spawn|spawn-desktop)$'
+KEY = 'Tab'
+
+
+
+def wake_word(choice, path=WAKE_WORDS):
+    """(phrases heard as the wake word, grammar) for a wake-word id.
+
+    The grammar is closed: the wake phrase, near-misses for it and common
+    words, then [unk]. Decoys give similar-sounding speech somewhere else to
+    land; everything else collapses to [unk]. An unknown id falls back to the
+    default."""
+    data = json.load(open(path))
+    words = {w['id']: w for w in data['wake_words']}
+    w = words.get(choice) or words[data['default']]
+    grammar = list(dict.fromkeys(w['hear'] + w['decoys'] + data['common_decoys']))
+    return w['hear'], grammar + ['[unk]']
+
+
+def chosen_wake():
+    try:
+        with open(os.path.expanduser('~/.config/spawn-point/voice-wake')) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def is_wake(text, phrases):
+    """Whole words only: "hey spawned" is not "hey spawn"."""
+    padded = f' {text} '
+    return any(f' {p} ' in padded for p in phrases)
+
+STATUS = None  # set in main() unless --input
+
+
+def emit(event, **fields):
+    record = {'event': event, **fields}
+    print(json.dumps(record), flush=True)
+    if STATUS:
+        record['at'] = time.time()
+        try:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATUS), prefix='.voice-')
+            with os.fdopen(fd, 'w') as out:
+                json.dump(record, out)
+            os.replace(tmp, STATUS)
+        except OSError:
+            pass
+
+
+class Vosk:
+    """The four libvosk calls the wake grammar needs (vosk-api's C API)."""
+
+    def __init__(self, model, grammar):
+        name = ctypes.util.find_library('vosk') or 'libvosk.so'
+        lib = self.lib = ctypes.CDLL(name)
+        lib.vosk_set_log_level.argtypes = [ctypes.c_int]
+        lib.vosk_model_new.restype = ctypes.c_void_p
+        lib.vosk_model_new.argtypes = [ctypes.c_char_p]
+        lib.vosk_recognizer_new_grm.restype = ctypes.c_void_p
+        lib.vosk_recognizer_new_grm.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_char_p]
+        lib.vosk_recognizer_accept_waveform.restype = ctypes.c_int
+        lib.vosk_recognizer_accept_waveform.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        for fn in ('vosk_recognizer_result', 'vosk_recognizer_partial_result'):
+            getattr(lib, fn).restype = ctypes.c_char_p
+            getattr(lib, fn).argtypes = [ctypes.c_void_p]
+        lib.vosk_recognizer_reset.argtypes = [ctypes.c_void_p]
+        lib.vosk_set_log_level(-1)
+        self.model = lib.vosk_model_new(model.encode())
+        if not self.model:
+            raise OSError(f'could not load the voice model in {model}')
+        self.rec = lib.vosk_recognizer_new_grm(self.model, float(RATE), json.dumps(grammar).encode())
+
+    def heard(self, frame):
+        """Text heard so far in this utterance."""
+        if self.lib.vosk_recognizer_accept_waveform(self.rec, frame, len(frame)):
+            return json.loads(self.lib.vosk_recognizer_result(self.rec)).get('text', '')
+        return json.loads(self.lib.vosk_recognizer_partial_result(self.rec)).get('partial', '')
+
+    def reset(self):
+        self.lib.vosk_recognizer_reset(self.rec)
+
+
+def hypr(*args):
+    """Run hyprctl; return (ok, output)."""
+    try:
+        out = subprocess.run(['hyprctl', *args], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    text = (out.stdout + out.stderr).strip()
+    return out.returncode == 0, text
+
+
+def dispatch(expr):
+    """One Lua dispatch; an error string or ''."""
+    ok, text = hypr('dispatch', expr)
+    return '' if ok and text in ('', 'ok') else (text or 'hyprctl failed')[:200]
+
+
+def spawn_open():
+    ok, text = hypr('clients', '-j')
+    try:
+        return ok and any(c.get('class') in SPAWN_CLASSES for c in json.loads(text or '[]'))
+    except ValueError:
+        return False
+
+
+class Key:
+    """Tab held through Hyprland's send_key_state so it stays down until released."""
+
+    def __init__(self, dry_run):
+        self.dry_run = dry_run
+        self.down = False
+
+    def _send(self, state):
+        if self.dry_run:
+            return ''
+        return dispatch(f'hl.dsp.send_key_state({{ mods = "", key = "{KEY}", state = "{state}", window = "{SELECTOR}" }})')
+
+    def press(self):
+        if not self.dry_run:
+            err = dispatch(f'hl.dsp.focus({{ window = "{SELECTOR}" }})')
+            if err:
+                return err
+            time.sleep(0.08)  # let focus settle before the key lands
+        err = self._send('down')
+        self.down = not err
+        return err
+
+    def release(self):
+        if self.down:
+            self.down = False
+            return self._send('up')
+        return ''
+
+
+def open_mic():
+    if shutil.which('pw-record'):
+        cmd = ['pw-record', '--raw', f'--rate={RATE}', '--channels=1', '--format=s16', '-']
+    else:
+        cmd = ['parec', '--raw', f'--rate={RATE}', '--channels=1', '--format=s16le', '--latency-msec=30']
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+
+def read_frame(stream):
+    buf = b''
+    while len(buf) < FRAME_BYTES:
+        chunk = stream.read(FRAME_BYTES - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def main():
+    global STATUS
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--silence-ms', type=int, default=1200, help='release after this much silence')
+    p.add_argument('--start-timeout-ms', type=int, default=4000, help='release if no speech follows the wake word')
+    p.add_argument('--guard-ms', type=int, default=450, help="ignore the wake word's own tail after pressing")
+    p.add_argument('--max-hold-s', type=int, default=60)
+    p.add_argument('--vad-level', type=int, default=2, choices=range(4))
+    p.add_argument('--model', default=MODEL)
+    p.add_argument('--wake', help='wake-word id from wake-words.json (default: the owner\'s choice)')
+    p.add_argument('--wake-words', default=WAKE_WORDS, help=argparse.SUPPRESS)
+    p.add_argument('--dry-run', action='store_true', help='detect and report, but never touch windows or keys')
+    p.add_argument('--input', help='read raw 16 kHz s16le mono audio from a file instead of the mic (tests)')
+    args = p.parse_args()
+
+    if not args.input and os.environ.get('XDG_RUNTIME_DIR'):
+        os.makedirs(os.path.join(os.environ['XDG_RUNTIME_DIR'], 'spawn-point'), mode=0o700, exist_ok=True)
+        STATUS = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'spawn-point', 'voice.json')
+
+    try:
+        import webrtcvad
+        if not os.path.isdir(args.model):
+            raise OSError('the voice model is missing')
+        phrases, grammar = wake_word(args.wake or chosen_wake(), args.wake_words)
+        vosk = Vosk(args.model, grammar)
+    except (ImportError, OSError, ValueError, KeyError) as e:
+        emit('error', code='setup', message=str(e))
+        return 2
+    vad = webrtcvad.Vad(args.vad_level)
+    key = Key(args.dry_run)
+    mic = None if args.input else open_mic()
+    stream = open(args.input, 'rb') if args.input else mic.stdout
+
+    def shutdown(*_):
+        key.release()
+        if mic:
+            mic.terminate()
+        emit('off')
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    emit('listening', wake=phrases[0])
+    holding = heard_speech = False
+    hold_start = last_voice = 0.0
+    frames = 0
+
+    try:
+        while True:
+            frame = read_frame(stream)
+            if frame is None:
+                if args.input:
+                    return 0
+                emit('error', code='mic', message='the microphone stream ended')
+                return 1
+            # Clock on audio, not wall time, so timing is exact for file input too.
+            frames += 1
+            now = frames * FRAME_MS / 1000
+
+            if not holding:
+                text = vosk.heard(frame)
+                if not is_wake(text, phrases):
+                    continue
+                vosk.reset()
+                emit('wake', heard=text)
+                if not args.dry_run and not spawn_open():
+                    emit('error', code='window', message='Spawn is not open')
+                    emit('listening', wake=phrases[0])
+                    continue
+                err = key.press()
+                if err:
+                    emit('error', code='hyprland', message=err)
+                    emit('listening', wake=phrases[0])
+                    continue
+                holding, heard_speech = True, False
+                hold_start = last_voice = now
+                emit('holding')
+                continue
+
+            # The wake fires on a partial result, so the end of "Savi" is still
+            # arriving; it must not count as the player's speech.
+            if (now - hold_start) * 1000 >= args.guard_ms and vad.is_speech(frame, RATE):
+                heard_speech = True
+                last_voice = now
+            quiet_ms = (now - last_voice) * 1000
+            limit = args.silence_ms if heard_speech else args.start_timeout_ms
+            if quiet_ms >= limit or now - hold_start >= args.max_hold_s:
+                err = key.release()
+                holding = False
+                vosk.reset()
+                emit('released', ms=int((now - hold_start) * 1000), spoke=heard_speech)
+                if err:
+                    emit('error', code='hyprland', message=err)
+                emit('listening', wake=phrases[0])
+    finally:
+        key.release()
+        if mic:
+            mic.terminate()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

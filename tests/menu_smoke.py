@@ -74,6 +74,8 @@ SEAMS = {
                 'readonly property var accountHelper: ' + recorder('account')),
     'microphone': ('readonly property var microphoneHelper: ["/usr/local/lib/spawn-kiosk/spawn-microphone"]',
                    'readonly property var microphoneHelper: ' + recorder('microphone')),
+    'voice': ('readonly property var voiceHelper: ["/usr/local/lib/spawn-kiosk/spawn-voice-switch"]',
+              'readonly property var voiceHelper: ' + recorder('voice')),
 
     'power': ('readonly property var powerCommand: ["/usr/bin/systemctl"]',
               'readonly property var powerCommand: ["/usr/bin/python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])", "' + str(record) + '"]'),
@@ -108,7 +110,8 @@ if left:
     raise SystemExit(f'menu_smoke: real command paths remain in the fixture {left}; refusing to run')
 # Every process the fixture can start is built from a swapped seam, or is the
 # read-only address lookup. Detached launches only reach the sign-in pane.
-seam_names = ('root.powerCommand', 'root.unitCommand', 'root.displayHelper', 'root.powerHelper', 'root.microphoneHelper', 'root.accountHelper')
+seam_names = ('root.powerCommand', 'root.unitCommand', 'root.displayHelper', 'root.powerHelper', 'root.microphoneHelper', 'root.accountHelper',
+              'root.voiceHelper')
 for rhs in re.findall(r'\.command\s*=\s*([^;\n]+)', qml):
     if not rhs.strip().startswith(seam_names):
         raise SystemExit(f'menu_smoke: process built outside a seam ({rhs.strip()}); refusing to run')
@@ -118,11 +121,14 @@ for literal in re.findall(r'command:\s*(\[[^\]]*\])', qml):
 for target in re.findall(r'execDetached\(\[\s*"([^"]+)"', qml):
     if target != '/usr/local/bin/spawn-browser':
         raise SystemExit(f'menu_smoke: detached launch of {target}; refusing to run')
-# Sockets (controller, ime) and the account status file only reach the private
-# runtime dir set below.
-if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 3 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', ''):
+# Sockets (controller, ime), the account status file and voice.json only reach
+# the private runtime dir set below.
+if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 4 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', '').replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"', ''):
     raise SystemExit('menu_smoke: unexpected socket or file path in the fixture; refusing to run')
 qml = qml.replace('    PanelWindow {', '    FloatingWindow {')
+# The wake-word list is read-only data: read the repo's copy.
+qml = qml.replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"',
+                  'path: "' + str(source / 'voice/wake-words.json') + '"')
 # Never scan the host's radios: settings pages only read live state here.
 for name in ('startScanning', 'stopScanning'):
     head = f'    function {name}(): void {{\n'
@@ -162,6 +168,7 @@ qml = qml.replace('    IpcHandler {', '''    Timer {
 # real input.
 runtime = fixture / 'run'
 (runtime / 'spawn-point').mkdir(parents=True, exist_ok=True)
+(runtime / 'spawn-point' / 'voice.json').unlink(missing_ok=True)
 PROFILES = [{'id': 'wasd-platformer', 'name': 'platformer (wasd)', 'match': ['Pixel Run', 'Jump*']},
             {'id': 'twin-stick', 'name': 'twin stick shooter', 'match': 'Arena*'},
             {'id': 'racing', 'name': 'racing (pinned only)', 'match': None}]
@@ -393,6 +400,43 @@ try:
     real_unit_command = json.loads(re.search(r'powerCommand: (\[.*\])', original).group(1)) + ['start']
     assert real_unit_command + units[-1] == ['/usr/bin/systemctl', 'start', 'spawn-factory-reset@keep-wifi.service']
 
+    # Voice prompts (Settings > Audio): off by default; the toggle goes through
+    # the voice seam only. A daemon "holding" event shows the listening notice;
+    # missing packages/model start the root setup unit once, and "ready" turns
+    # voice back on.
+    assert is_true(call('openPage', 'audio'))
+    wait(lambda: 'voice prompts' in labels() and 'the microphone is only used for voice while this is on' in labels(), 'voice rows (off)')
+    assert seam_calls('voice') == [['state']], seam_calls('voice')
+    goto('voice'); call('input', 'accept')
+    wait(lambda: ['on'] in seam_calls('voice'), 'voice on via the seam')
+    voice_file = runtime / 'spawn-point' / 'voice.json'
+    def voice_event(record):  # like the daemon: atomic replace, stamped with its time
+        tmp = voice_file.with_name('.voice-tmp'); tmp.write_text(json.dumps({**record, 'at': time.time()})); os.replace(tmp, voice_file)
+    voice_event({'event': 'error', 'code': 'setup', 'message': 'the voice model is missing'})
+    wait(lambda: ['spawn-voice-setup.service'] in seam_calls('unit'), 'voice setup unit started')
+    write_status('voice-setup.json', json.dumps({'state': 'working', 'message': 'downloading the voice model (40 MB)'}))
+    wait(lambda: 'downloading the voice model' in labels(), 'voice setup progress row')
+    write_status('voice-setup.json', json.dumps({'state': 'ready', 'message': 'voice prompts are ready'}))
+    wait(lambda: seam_calls('voice').count(['on']) == 2, 'voice restarted after setup')
+    voice_event({'event': 'listening'})
+    wait(lambda: 'listening for "hey savi"' in labels(), 'voice listening row')
+    # Wake word: a cycle row (left/right or A), through the seam; hints follow it.
+    goto('voice-wake')
+    assert 'wake word  "hey savi"' in labels(), labels()
+    call('input', 'right')
+    wait(lambda: ['wake', 'hey-spawn'] in seam_calls('voice'), 'wake word via the seam')
+    wait(lambda: 'wake word  "hey spawn"' in labels() and 'say "hey spawn", then talk' in labels()
+         and 'listening for "hey spawn"' in labels(), 'wake word rows follow the choice')
+    call('input', 'left')
+    wait(lambda: seam_calls('voice')[-1] == ['wake', 'hey-savi'], 'wake word back to hey savi')
+    shot('audio-voice')
+    voice_event({'event': 'holding'})
+    wait(lambda: call('toast') == 'listening · talk to spawn', 'voice listening notice')
+    assert seam_calls('unit').count(['spawn-voice-setup.service']) == 1, 'setup starts once per switch-on'
+    goto('voice'); call('input', 'accept')
+    wait(lambda: ['off'] in seam_calls('voice'), 'voice off via the seam')
+    wait(lambda: 'the microphone is only used for voice while this is on' in labels(), 'voice rows (off again)')
+
     # Controller: battery, automatic switching, rumble, game profiles (all over the fake broker).
     broker_say('battery Fixture Pad\t80\t0'); broker_say('battery Spare Pad\t-1\t1'); broker_say('gamemode auto\t0')
     assert is_true(call('openPage', 'controller'))
@@ -564,7 +608,7 @@ try:
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
           'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/game toggle + L3+R3 tip, diagnostics/status files, '
           'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
-          'low-battery toast, controller Select cancels sign-in, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
+          'low-battery toast, controller Select cancels sign-in, voice prompts toggle/setup/listening notice, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:
     process.terminate()
     try: process.wait(timeout=5)

@@ -101,6 +101,11 @@ ota_release = _json.loads((payload_root / 'usr/local/share/spawn-kiosk/ota/relea
 assert ota_release['version'] == (root / 'VERSION').read_text().strip()
 assert 'usr/local/lib/spawn-kiosk/spawn-update' in ota_release['files'] and 'usr/local/share/spawn-kiosk/ota/release.json' not in ota_release['files']
 assert '@SPAWN_CLASS@' not in (payload_root / 'usr/local/share/spawn-kiosk/hyprland.lua').read_text()
-assert "'minisign']" in (root / 'scripts/prepare.py').read_text()
+assert "'minisign'," in (root / 'scripts/prepare.py').read_text()
+# Voice prompts: packages in the install set (checked in the built package
+# list), the pinned model preinstalled where spawn-voice looks for it.
+assert ' minisign vosk-api python-webrtcvad >> /tmp/spawn-base.packages' in (root / 'upstream/builder/build-iso.sh').read_text()
+assert (staged / 'opt/spawn-voice/model/conf/model.conf').is_file() and (staged / 'opt/spawn-voice/model/am/final.mdl').stat().st_size > 1_000_000
+assert 'usr/local/lib/spawn-kiosk/spawn-voice' in ota_release['files'] and 'etc/systemd/user/spawn-voice.service' in ota_release['files']
 assert 'spawn-update-check.timer' in (payload_root / 'usr/local/share/spawn-kiosk/target.d/30-lifecycle.sh').read_text()
-print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record')
+print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts payload')

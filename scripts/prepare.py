@@ -45,7 +45,9 @@ extra = ['mesa', 'lib32-mesa', 'vulkan-intel', 'vulkan-radeon',
          # The kiosk sign-in browser runs under bwrap with its own policy dir.
          'bubblewrap', 'opencode', 'pciutils', 'python-websocket-client',
          # Verifies signed Spawn Point OTA releases (spawn-update).
-         'minisign']
+         'minisign',
+         # Voice prompts (spawn-voice): the offline recognizer and speech detector.
+         'vosk-api', 'python-webrtcvad']
 anchor = 'cp "${base_pkg_lists[0]}" "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.packages"'
 addition = '''# Spawn kiosk: retain Omarchy base and include the native runtime/GPU stack.
 # omarchy-hyprland-titlebars pins an exact Hyprland the repos no longer ship;
@@ -131,6 +133,11 @@ shutil.copytree(payload, staging / 'opt/spawn', symlinks=True)
 for item in [staging / 'opt/spawn', *(staging / 'opt/spawn').rglob('*')]:
     if not item.is_symlink():
         item.chmod(item.stat().st_mode | (0o755 if item.is_dir() else 0o444))
+
+# Voice prompts: the pinned wake-word model, preinstalled so the toggle works
+# offline (consoles updated over the air fetch it with spawn-voice-setup).
+from voice_model import fetch as fetch_voice_model
+shutil.copytree(fetch_voice_model(), staging / 'opt/spawn-voice/model')
 
 shutil.copy2(ROOT / 'scripts/configure-target.sh', staging / 'configure-target.sh')
 # Spawn Point boot splash: Omarchy's pinned Plymouth script and assets with the
