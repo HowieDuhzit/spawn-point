@@ -33,7 +33,14 @@ def version():
     return text
 
 
-def build_tree(dest):
+def dev_version(stamp):
+    """A dev branch build: VERSION-dev.<UTC YYYYMMDDHHMM>, ordered before VERSION itself."""
+    if not re.fullmatch(r'\d{12}', stamp):
+        raise SystemExit(f'dev build stamp must be YYYYMMDDHHMM, not {stamp!r}')
+    return f'{version()}-dev.{stamp}'
+
+
+def build_tree(dest, release_version=None, channel='main'):
     """Write the release into dest (an empty or new directory); return release.json."""
     dest = pathlib.Path(dest)
     prefixes = updater_constant('POINT_PREFIXES')
@@ -59,6 +66,6 @@ def build_tree(dest):
             mode = 0o755 if item.stat().st_mode & 0o111 else 0o644
             item.chmod(mode)
             files[item.relative_to(dest).as_posix()] = {'sha256': digest, 'mode': mode}
-    release = {'version': version(), 'files': files}
+    release = {'version': release_version or version(), 'channel': channel, 'files': files}
     (ota / 'release.json').write_text(json.dumps(release, indent=2, sort_keys=True) + '\n')
     return release

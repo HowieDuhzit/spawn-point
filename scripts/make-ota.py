@@ -14,6 +14,10 @@
       manifest. Writes output/ota/: spawn-point-<v>.tar.xz,
       spawn-point-ota.json and spawn-point-ota.json.minisig. Publish all three
       as assets of a GitHub release tagged v<version>.
+  scripts/make-ota.py build --channel dev [--key PATH] [--repo OWNER/REPO]
+      A dev branch build, version <VERSION>-dev.<UTC YYYYMMDDHHMM>, for the
+      rolling GitHub pre-release tagged dev. Consoles follow it only after
+      choosing the dev branch in Settings → Updates.
 
 Keys and signatures use minisign's formats (Ed25519, prehashed "ED"
 signatures), so `minisign -V` on the console verifies them and the minisign
@@ -30,10 +34,11 @@ import re
 import sys
 import tarfile
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from spawn_point_release import OTA, build_tree, version  # noqa: E402
+from spawn_point_release import OTA, build_tree, dev_version, version  # noqa: E402
 
 KEY = pathlib.Path.home() / '.config/spawn-point/ota.key'
 OUT = ROOT / 'output/ota'
@@ -122,7 +127,8 @@ def channel(args):
     (OTA / 'channel.conf').write_text(
         '# Spawn Point OTA channel, baked into the ISO and every bundle.\n'
         '# /etc/spawn-point/update.conf on a console can override it.\n'
-        f'POINT_FEED_URL="https://github.com/{args.repo}/releases/latest/download/{MANIFEST}"\n')
+        f'POINT_FEED_URL="https://github.com/{args.repo}/releases/latest/download/{MANIFEST}"\n'
+        f'POINT_DEV_FEED_URL="https://github.com/{args.repo}/releases/download/dev/{MANIFEST}"\n')
     print(f'channel: github.com/{args.repo} latest release')
 
 
@@ -135,12 +141,13 @@ def build(args):
     baked = (OTA / 'minisign.pub').read_text().splitlines()[1] if (OTA / 'minisign.pub').is_file() else ''
     if baked != public_line(key_id, public):
         sys.exit('make-ota: this key is not the one in ota/minisign.pub; consoles would reject the release')
-    current = version()
+    dev = args.channel == 'dev'
+    current = dev_version(time.strftime('%Y%m%d%H%M', time.gmtime())) if dev else version()
     name = f'spawn-point-{current}.tar.xz'
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='spawn-ota-') as temp:
         tree = pathlib.Path(temp) / 'tree'
-        release = build_tree(tree)
+        release = build_tree(tree, current, args.channel)
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:xz', format=tarfile.PAX_FORMAT) as tar:
             def add(arcname, data, mode):
@@ -157,9 +164,9 @@ def build(args):
     (OUT / name).write_bytes(bundle)
     url = f'{args.base_url.rstrip("/")}/{name}' if args.base_url else name
     if args.repo:
-        url = f'https://github.com/{args.repo}/releases/download/v{current}/{name}'
-    manifest = json.dumps({'version': current, 'url': url, 'sha256': hashlib.sha256(bundle).hexdigest(),
-                           'size': len(bundle)}, indent=2) + '\n'
+        url = f'https://github.com/{args.repo}/releases/download/{"dev" if dev else "v" + current}/{name}'
+    manifest = json.dumps({'version': current, 'channel': args.channel, 'url': url,
+                           'sha256': hashlib.sha256(bundle).hexdigest(), 'size': len(bundle)}, indent=2) + '\n'
     (OUT / MANIFEST).write_text(manifest)
     (OUT / (MANIFEST + '.minisig')).write_text(
         sign(manifest.encode(), key_id, seed, f'Spawn Point {current} {hashlib.sha256(bundle).hexdigest()}'))
@@ -178,6 +185,7 @@ def main():
     b.add_argument('--key', default=str(KEY))
     b.add_argument('--repo', help='OWNER/REPO: absolute bundle URL for the v<version> release')
     b.add_argument('--base-url', help='https base URL the bundle is served from')
+    b.add_argument('--channel', choices=('main', 'dev'), default='main')
     args = parser.parse_args()
     {'keygen': keygen, 'channel': channel, 'build': build}[args.command](args)
 

@@ -35,12 +35,30 @@ A toast says "updates are ready" when the background check finds something. Abou
 
 If the next boot doesn't reach a running Spawn session, the console restores the snapshot once and holds that Spawn Point release and that package set. A newer release, or newer packages, are tried normally. See D1-lifecycle.md for the rollback mechanism.
 
+## Branches: main and dev (1.0.14)
+
+Settings → Updates → developer → **update branch** picks which Spawn Point branch a console follows. It starts `spawn-update-set@channel-main|channel-dev.service`, which stores `channel` in `update-prefs.json` and runs a check.
+- **main**: `POINT_FEED_URL`, the latest GitHub release (`v<VERSION>`).
+- **dev**: `POINT_DEV_FEED_URL`, the rolling GitHub pre-release tagged `dev`. Built from the `dev` git branch with `scripts/make-ota.py build --channel dev`, version `<VERSION>-dev.<UTC YYYYMMDDHHMM>`, signed with the same key.
+- The signed manifest and the bundle's release.json both carry `channel`. A feed serving the other branch's release, or a bundle naming another branch, is refused. A manifest without `channel` is main (releases up to 1.0.13).
+- Within one branch an older version is never installed (`X.Y.Z-dev.N` sorts before `X.Y.Z`). Moving to the other branch installs its current release whatever the version, and the files the old branch had and the new one doesn't are removed as usual.
+- release.json on the console records the installed `channel`; a staged bundle from the other branch is never installed.
+
+Publishing a dev build (from the `dev` branch):
+```
+./scripts/make-ota.py build --channel dev --repo HowieDuhzit/spawn-point --key <(op document get "Spawn Point OTA signing key" --vault Private)
+gh release delete dev --cleanup-tag --yes   # if one exists
+gh release create dev --prerelease --target dev --title "Spawn Point dev" output/ota/spawn-point-<v>.tar.xz output/ota/spawn-point-ota.json output/ota/spawn-point-ota.json.minisig
+```
+A pre-release never becomes "latest", so main consoles never see it.
+
 ## Overrides in `/etc/spawn-point/update.conf` (optional, root-owned)
 
 ```
 SPAWN_MANIFEST_URL="https://…/spawn-release.json"   # pin Spawn to your own manifest instead of the feed
 SPAWN_FEED_URL=                                     # empty: never update Spawn
 POINT_FEED_URL="https://…/spawn-point-ota.json"     # another Spawn Point channel
+POINT_DEV_FEED_URL="https://…/spawn-point-ota.json" # another dev branch feed
 POINT_UPDATES=no                                    # never update Spawn Point
 SYSTEM_UPDATES=no                                   # never run pacman
 AUTO_APPLY_SPAWN=no                                 # Sunday run stages Spawn but leaves installing to the menu

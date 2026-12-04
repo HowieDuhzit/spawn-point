@@ -368,6 +368,14 @@ try:
     write_status('update-prefs.json', json.dumps({'restart': True, 'download': False}))
     wait(lambda: 'restarts by itself when an update needs it' in call('rowDump'), 'update-prefs.json read')
     assert 'updates download when you install them' in call('rowDump') and 'the console restarts if needed' in call('rowDump')
+    # Developer setting: the branch switch arms first, then starts its unit.
+    goto('update-branch'); call('input', 'accept')
+    time.sleep(.4)
+    assert len(seam_calls('unit')) == 3 and call('pendingKey') == 'update-branch', 'branch switch needs a second accept'
+    call('input', 'accept')
+    wait(lambda: seam_calls('unit')[-1:] == [['spawn-update-set@channel-dev.service']], 'dev branch unit')
+    write_status('update-prefs.json', json.dumps({'restart': True, 'download': False, 'channel': 'dev'}))
+    wait(lambda: 'dev · test builds' in call('rowDump'), 'dev branch shown')
     shot('updates')
     # Finished, needs a restart: the row arms like any power action; back disarms it.
     write_status('update.json', json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
@@ -385,7 +393,7 @@ try:
     call('close')
     assert is_true(call('openPage', 'system')) and call('page') == 'system'
     goto('diagnostics'); call('input', 'accept')
-    wait(lambda: len(seam_calls('unit')) == 4, 'diagnostics unit')
+    wait(lambda: len(seam_calls('unit')) == 5, 'diagnostics unit')
     assert 'saved to the usb stick' in call('rowDump')
     shot('system')
     write_status('update.json', json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
@@ -412,12 +420,13 @@ try:
     shot('reset-confirm')
     goto('reset-go'); call('input', 'accept')
     time.sleep(.4)
-    assert len(seam_calls('unit')) == 4, 'arming the reset must not start it'
+    assert len(seam_calls('unit')) == 5, 'arming the reset must not start it'
     shot('reset-confirm-armed')
     call('input', 'accept')
-    wait(lambda: len(seam_calls('unit')) == 5, 'factory reset unit')
+    wait(lambda: len(seam_calls('unit')) == 6, 'factory reset unit')
     units = seam_calls('unit')
-    assert units == [['spawn-update-check.service'], ['spawn-update-apply.service'], ['spawn-update-set@restart-on.service'], ['spawn-diagnostics.service'],
+    assert units == [['spawn-update-check.service'], ['spawn-update-apply.service'], ['spawn-update-set@restart-on.service'],
+                     ['spawn-update-set@channel-dev.service'], ['spawn-diagnostics.service'],
                      ['spawn-factory-reset@keep-wifi.service']], units
     real_unit_command = json.loads(re.search(r'powerCommand: (\[.*\])', original).group(1)) + ['start']
     assert real_unit_command + units[-1] == ['/usr/bin/systemctl', 'start', 'spawn-factory-reset@keep-wifi.service']

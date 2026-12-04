@@ -535,6 +535,7 @@ try:
 
     # ── Spawn Point releases: signed channel, bundle, one snapshot ──────────
     point_url = 'https://github.com/example/spawn-point/releases/latest/download/spawn-point-ota.json'
+    dev_url = 'https://github.com/example/spawn-point/releases/download/dev/spawn-point-ota.json'
     OTA = 'usr/local/share/spawn-kiosk/ota'
     old_files = {'usr/local/bin/spawn-thing': b'old thing\n', 'usr/local/share/spawn-kiosk/stale.txt': b'stale\n'}
 
@@ -542,16 +543,19 @@ try:
         ota = root / OTA
         ota.mkdir(parents=True, exist_ok=True)
         (ota / 'minisign.pub').write_text('test-pub\n')
-        (ota / 'channel.conf').write_text(f'# baked\nPOINT_FEED_URL="{point_url}"\n')
+        (ota / 'channel.conf').write_text(f'# baked\nPOINT_FEED_URL="{point_url}"\nPOINT_DEV_FEED_URL="{dev_url}"\n')
         for rel, data in old_files.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_bytes(data)
         (ota / 'release.json').write_text(json.dumps({'version': '1.0.0', 'files': {
             rel: {'sha256': hashlib.sha256(d).hexdigest(), 'mode': 0o644} for rel, d in old_files.items()}}))
 
-    def point_publish(world, version, files, sign=True, extra=(), release_version=None, hook=None, tamper=False):
+    def point_publish(world, version, files, sign=True, extra=(), release_version=None, hook=None, tamper=False,
+                      channel=None, bundle_channel=None):
+        """channel: 'dev' serves on the dev feed (and names it); None is an old-style main release."""
+        feed = dev_url if channel == 'dev' else point_url
         bundle = fixtures / f'point-{world.fake.name}-{version}.tar.xz'
-        release = {'version': release_version or version,
+        release = {'version': release_version or version, **({'channel': bundle_channel or channel} if channel else {}),
                    'files': {rel: {'sha256': hashlib.sha256(d).hexdigest(), 'mode': m} for rel, (d, m) in files.items()}}
         with tarfile.open(bundle, 'w:xz') as tar:
             def add(name, data, mode=0o644, kind=tarfile.REGTYPE, link=''):
@@ -567,12 +571,12 @@ try:
                 add(*entry)
         name = f'spawn-point-{version}.tar.xz'
         manifest = fixtures / f'point-{world.fake.name}-{version}.json'
-        manifest.write_text(json.dumps({'version': version, 'url': name,
+        manifest.write_text(json.dumps({'version': version, 'url': name, **({'channel': channel} if channel else {}),
                                         'sha256': hashlib.sha256(bundle.read_bytes()).hexdigest()}))
         sig = fixtures / (manifest.name + '.minisig')
         sig.write_text('sig:' + hashlib.sha256(manifest.read_bytes()).hexdigest() if sign else 'sig:forged')
-        world.scenario['urls'] = {point_url: str(manifest), point_url + '.minisig': str(sig),
-                                  urllib.parse.urljoin(point_url, name): str(bundle)}
+        world.scenario.setdefault('urls', {}).update({feed: str(manifest), feed + '.minisig': str(sig),
+                                                      urllib.parse.urljoin(feed, name): str(bundle)})
         world.save()
 
     w = World(base, 'point', 'HEALTH_TIMEOUT_MINUTES=0.01\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n')
@@ -601,7 +605,8 @@ try:
     point_publish(w, '1.1.0', new_files, hook='echo migrated\n')
     ok(w.run(UPDATE, 'check'))
     st = w.status('update')
-    assert st['point'] == {'current': '1.0.0', 'available': '1.1.0', 'staged': True, 'source': 'signed'}, st
+    assert st['point'] == {'current': '1.0.0', 'available': '1.1.0', 'staged': True, 'source': 'signed',
+                           'channel': 'main', 'installed_channel': 'main'}, st
     ok(w.run(UPDATE, 'apply'))
     thing = w.sys / 'usr/local/bin/spawn-thing'
     assert thing.read_bytes() == b'new thing\n' and mode(thing) == 0o755
@@ -638,6 +643,57 @@ try:
     point_publish(w, '1.1.1', new_files)
     ok(w.run(UPDATE, 'check'))
     assert w.status('update')['point']['staged'] is True
+
+    # ── developer setting: the dev branch and back ──────────────────────────
+    w = World(base, 'branch', 'HEALTH_TIMEOUT_MINUTES=0.01\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n')
+    bake_point(w.sys)
+    release = lambda: json.loads((w.sys / OTA / 'release.json').read_text())
+    point_publish(w, '1.1.0', new_files, channel='main')
+    dev_files = {**new_files, 'usr/local/share/spawn-kiosk/dev-only.qml': (b'native ui\n', 0o644)}
+    point_publish(w, '1.2.0-dev.202612041200', dev_files, channel='dev')
+    ok(w.run(UPDATE, 'check'))
+    assert w.status('update')['point']['available'] == '1.1.0', 'main follows main'
+    assert w.run(UPDATE, 'set', 'channel-beta').returncode == 2
+    ok(w.run(UPDATE, 'set', 'channel-dev'))  # chooses dev, then checks it
+    assert json.loads((w.sys / 'var/lib/spawn-point/update-prefs.json').read_text()) == {'channel': 'dev'}
+    st = w.status('update')
+    assert st['point']['channel'] == 'dev' and st['point']['available'] == '1.2.0-dev.202612041200' and st['point']['staged'], st
+    ok(w.run(UPDATE, 'apply'))
+    assert release()['version'] == '1.2.0-dev.202612041200' and release()['channel'] == 'dev'
+    assert (w.sys / 'usr/local/share/spawn-kiosk/dev-only.qml').exists()
+    # within dev: newer dev builds install, older ones are never replayed
+    point_publish(w, '1.2.0-dev.202612031200', dev_files, channel='dev')
+    ok(w.run(UPDATE, 'check'))
+    assert 'up to date' in w.status('update')['message'] and not w.status('update')['point']['staged']
+    point_publish(w, '1.2.0-dev.202612041300', dev_files, channel='dev')
+    ok(w.run(UPDATE, 'check'))
+    assert w.status('update')['point']['available'] == '1.2.0-dev.202612041300'
+    # a feed serving the other branch's release, or a bundle naming another branch, is refused
+    point_publish(w, '1.2.0-dev.202612041400', dev_files, channel='dev')
+    w.scenario['urls'][dev_url] = w.scenario['urls'][point_url]
+    w.scenario['urls'][dev_url + '.minisig'] = w.scenario['urls'][point_url + '.minisig']
+    w.save()
+    assert w.run(UPDATE, 'check').returncode == 1 and 'served a main release' in w.status('update')['error']
+    point_publish(w, '1.2.0-dev.202612041500', dev_files, channel='dev', bundle_channel='main')
+    assert w.run(UPDATE, 'check').returncode == 1 and 'not a dev release' in w.status('update')['error']
+    # back to main: its release installs although its version is lower, and dev-only files go
+    ok(w.run(UPDATE, 'set', 'channel-main'))
+    st = w.status('update')
+    assert st['point']['available'] == '1.1.0' and st['point']['staged'] and st['point']['installed_channel'] == 'dev', st
+    ok(w.run(UPDATE, 'apply'))
+    assert release()['version'] == '1.1.0' and release()['channel'] == 'main'
+    assert not (w.sys / 'usr/local/share/spawn-kiosk/dev-only.qml').exists()
+    ok(w.run(UPDATE, 'check'))
+    assert 'Spawn Point 1.1.0 is up to date' in w.status('update')['message']
+    # a dev bundle staged before switching back is never installed on main
+    point_publish(w, '1.2.0-dev.202612041600', dev_files, channel='dev')
+    ok(w.run(UPDATE, 'set', 'channel-dev'))
+    assert w.status('update')['point']['staged']
+    ok(w.run(UPDATE, 'set', 'download-off'))
+    (w.sys / 'var/lib/spawn-point/update-prefs.json').write_text(json.dumps({'channel': 'main', 'download': False}))
+    point_publish(w, '1.1.0', new_files, channel='main')
+    ok(w.run(UPDATE, 'apply'))
+    assert release()['version'] == '1.1.0' and release()['channel'] == 'main'
 
     # Spawn Point lands, then pacman fails: the status still says what was installed.
     w = World(base, 'pointpac', 'HEALTH_TIMEOUT_MINUTES=0.01\nHEALTH_STABLE_SECONDS=0.1\nHEALTH_POLL_SECONDS=0.05\n')
@@ -852,7 +908,8 @@ for (const [key, rules] of [['alone', own], ['chain', chain]]) {
   const o = out[key];
   for (const unit of ['spawn-factory-reset@keep-wifi.service', 'spawn-factory-reset@full.service',
                       'spawn-update-check.service', 'spawn-update-apply.service',
-                      ...['download', 'install', 'restart'].flatMap((n) => [`spawn-update-set@${n}-on.service`, `spawn-update-set@${n}-off.service`])])
+                      ...['download', 'install', 'restart'].flatMap((n) => [`spawn-update-set@${n}-on.service`, `spawn-update-set@${n}-off.service`]),
+                      'spawn-update-set@channel-main.service', 'spawn-update-set@channel-dev.service'])
     o['start ' + unit] = decide(rules, MU, start(unit), 'spawn', good);
   o.stop = decide(rules, MU, {unit: 'spawn-update-apply.service', verb: 'stop'}, 'spawn', good);
   o.restart = decide(rules, MU, {unit: 'spawn-update-check.service', verb: 'restart'}, 'spawn', good);
@@ -861,6 +918,7 @@ for (const [key, rules] of [['alone', own], ['chain', chain]]) {
   o.auto = decide(rules, MU, start('spawn-update-auto.service'), 'spawn', good);
   o.setother = decide(rules, MU, start('spawn-update-set@health-on.service'), 'spawn', good);
   o.setbare = decide(rules, MU, start('spawn-update-set@.service'), 'spawn', good);
+  o.setchannel = decide(rules, MU, start('spawn-update-set@channel-beta.service'), 'spawn', good);
   o.diagnostics = decide(rules, MU, start('spawn-diagnostics.service'), 'spawn', good);
   o.nodetails = decide(rules, MU, {}, 'spawn', good);
   o.inactive = decide(rules, MU, start('spawn-update-check.service'), 'spawn', {...good, active: 'no'});
@@ -873,8 +931,9 @@ console.log(JSON.stringify(out));
 """
 MINE = ('spawn-factory-reset@keep-wifi.service', 'spawn-factory-reset@full.service',
         'spawn-update-check.service', 'spawn-update-apply.service',
-        *(f'spawn-update-set@{n}-{v}.service' for n in ('download', 'install', 'restart') for v in ('on', 'off')))
-DENIED = ('stop', 'restart', 'other', 'template', 'auto', 'setother', 'setbare', 'nodetails', 'inactive', 'remote', 'nosession')
+        *(f'spawn-update-set@{n}-{v}.service' for n in ('download', 'install', 'restart') for v in ('on', 'off')),
+        'spawn-update-set@channel-main.service', 'spawn-update-set@channel-dev.service')
+DENIED = ('stop', 'restart', 'other', 'template', 'auto', 'setother', 'setbare', 'setchannel', 'nodetails', 'inactive', 'remote', 'nosession')
 node = shutil.which('node')
 polkit_note = 'polkit check skipped (node absent)'
 if node:
@@ -905,11 +964,11 @@ if node:
         assert chain[case] == 'no', ('chain must deny', case, chain)
     assert chain['diagnostics'] == 'yes', '10 blocks a later rule unit'
     assert chain['admin'] == 'default', chain
-    polkit_note = ('polkit grants only start on the four units and six update switches, silent otherwise; '
+    polkit_note = ('polkit grants only start on the four units, six update switches and two branches, silent otherwise; '
                    'in the 00/10/11/99 chain D2 diagnostics still passes and the rest is denied')
 
 print('PASS: lifecycle fail-closed seam; factory reset refuses without @factory, keep-wifi/full Wi-Fi and '
       'sign-in, boot rebuild restore; Spawn checksum/https/package-type rejected, atomic swap, prev rollback, '
       'failed-start revert; official feed SHA-512 and same-host; Spawn Point signed channel (unsigned, altered, '
       'out-of-area, symlink, traversal, setuid, version-mismatch rejected), install/remove/hook under one snapshot, '
-      'no downgrade, rollback holds the release; automatic download/install/restart switches and update.conf defaults; pacman with snapper pre-snapshot, boot-health rollback once only, hold; ' + polkit_note)
+      'no downgrade, rollback holds the release; automatic download/install/restart switches and update.conf defaults; dev branch and back (branch-checked feed and bundle, no replay within a branch); pacman with snapper pre-snapshot, boot-health rollback once only, hold; ' + polkit_note)

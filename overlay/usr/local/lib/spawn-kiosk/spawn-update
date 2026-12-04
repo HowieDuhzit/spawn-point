@@ -16,6 +16,9 @@ Subcommands
                    restart on it reboots when the update needs it.
   auto             check, then apply if automatic install is on (the weekly timer)
   set NAME-on|off  the menu's choices: NAME is download, install or restart
+  set channel-main|channel-dev
+                   the developer setting: which Spawn Point branch to follow; then
+                   checks it
   rollback-spawn   owner tool: put /opt/spawn.prev back
   health           boot-health check after a system update; rolls back once
   factory-reset M  M is keep-wifi or full; stage the factory root and reboot
@@ -140,6 +143,11 @@ HOLD = UPDATE_DIR + '/system-hold.json'
 # overlay; only this helper (spawn-update-set@.service) writes it.
 PREFS = STATE_DIR + '/update-prefs.json'
 AUTO = {'download': 'AUTO_DOWNLOAD', 'install': 'AUTO_INSTALL', 'restart': 'AUTO_RESTART'}
+# Spawn Point branches: main follows the latest release, dev the rolling dev
+# pre-release (versions X.Y.Z-dev.N). The signed manifest and the bundle both
+# name their branch. Moving between branches may go to a lower version; within
+# one branch an older version is never installed.
+CHANNELS = {'main': 'POINT_FEED_URL', 'dev': 'POINT_DEV_FEED_URL'}
 SWAP_MARKER = STATE_DIR + '/root-swap-pending.json'
 FACTORY_HOME = STATE_DIR + '/factory-home/spawn'
 NEXT, OLD_PREFIX = '@spawn-next', '@spawn-old-'
@@ -155,7 +163,7 @@ POINT_RELEASE, POINT_KEY, POINT_CHANNEL = POINT_DIR + '/release.json', POINT_DIR
 POINT_PREFIXES = ('etc/systemd/', 'etc/polkit-1/rules.d/', 'etc/udev/rules.d/', 'etc/modules-load.d/',
                   'etc/pacman.d/hooks/', 'etc/limine-entry-tool.d/', 'usr/lib/tmpfiles.d/', 'usr/local/')
 SPAWN_FEED = 'https://spawnfile.io/desktop/releases/latest-linux.yml'
-DEFAULTS = {'SPAWN_MANIFEST_URL': '', 'SPAWN_FEED_URL': SPAWN_FEED, 'POINT_FEED_URL': '',
+DEFAULTS = {'SPAWN_MANIFEST_URL': '', 'SPAWN_FEED_URL': SPAWN_FEED, 'POINT_FEED_URL': '', 'POINT_DEV_FEED_URL': '',
             'POINT_UPDATES': 'yes', 'SYSTEM_UPDATES': 'yes', 'AUTO_APPLY_SPAWN': 'yes',
             'AUTO_DOWNLOAD': 'yes', 'AUTO_INSTALL': 'yes', 'AUTO_RESTART': 'no',
             'HEALTH_TIMEOUT_MINUTES': '10', 'HEALTH_STABLE_SECONDS': '30', 'HEALTH_POLL_SECONDS': '5',
@@ -230,7 +238,7 @@ def config():
                     key, value = match.groups()
                     if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
                         value = value[1:-1]
-                    if key in DEFAULTS and (path == CONF or key == 'POINT_FEED_URL'):
+                    if key in DEFAULTS and (path == CONF or key in CHANNELS.values()):
                         values[key] = value
         except FileNotFoundError:
             pass
@@ -243,6 +251,13 @@ def prefs(values):
     chosen = chosen if isinstance(chosen, dict) else {}
     return {name: chosen[name] if isinstance(chosen.get(name), bool) else values[key] == 'yes'
             for name, key in AUTO.items()}
+
+
+def channel():
+    """The Spawn Point branch chosen in the developer setting; main by default."""
+    chosen = read_json(P(PREFS), {})
+    value = chosen.get('channel') if isinstance(chosen, dict) else None
+    return value if value in CHANNELS else 'main'
 
 
 def number(values, key):
@@ -290,6 +305,15 @@ def version_tuple(text):
     if not isinstance(text, str) or not re.fullmatch(r'\d{1,6}\.\d{1,6}\.\d{1,6}', text):
         return None
     return tuple(int(part) for part in text.split('.'))
+
+
+def point_version(text):
+    """Order of Spawn Point versions: X.Y.Z-dev.N comes before X.Y.Z."""
+    match = re.fullmatch(r'(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-dev\.(\d{1,14}))?', text) if isinstance(text, str) else None
+    if not match:
+        return None
+    major, minor, patch, dev = match.groups()
+    return (int(major), int(minor), int(patch), 0 if dev else 1, int(dev or 0))
 
 
 def rename_exchange(a, b):
@@ -634,7 +658,7 @@ def point_allowed(rel):
             and rel.startswith(POINT_PREFIXES) and not rel.startswith(POINT_DIR.lstrip('/') + '/release.json'))
 
 
-def read_point_manifest(url):
+def read_point_manifest(url, want='main'):
     if not os.path.isfile(P(POINT_KEY)):
         raise Refused('Spawn Point updates have no signing key on this console')
     staging = P(UPDATE_DIR + '/staging')
@@ -647,21 +671,25 @@ def read_point_manifest(url):
     if run('minisign', '-V', '-q', '-p', P(POINT_KEY), '-m', target, '-x', sig, check=False).returncode != 0:
         raise RuntimeError('the Spawn Point update is not signed by this console\'s release key; not installed')
     manifest = read_json(target)
-    if not isinstance(manifest, dict) or version_tuple(manifest.get('version')) is None:
+    if not isinstance(manifest, dict) or point_version(manifest.get('version')) is None:
         raise RuntimeError('Spawn Point manifest has no MAJOR.MINOR.PATCH version')
+    if manifest.get('channel', 'main') != want:
+        raise RuntimeError(f'the Spawn Point {want} feed served a {manifest.get("channel")} release; not installed')
     bundle = urllib.parse.urljoin(url, str(manifest.get('url', '')))
     if not bundle.startswith('https://'):
         raise RuntimeError('Spawn Point bundle url must be https://')
     if not re.fullmatch(r'[0-9a-f]{64}', str(manifest.get('sha256', ''))):
         raise RuntimeError('Spawn Point manifest sha256 must be 64 lowercase hex digits')
-    return {'url': bundle, 'version': manifest['version'], 'sha256': manifest['sha256']}
+    return {'url': bundle, 'version': manifest['version'], 'sha256': manifest['sha256'], 'channel': want}
 
 
-def check_point_tree(tree, version):
+def check_point_tree(tree, version, want='main'):
     """Every file the release lists is present, matches, and stays in bounds."""
     release = read_json(os.path.join(tree, 'release.json'))
     if not isinstance(release, dict) or release.get('version') != version:
         raise RuntimeError(f'Spawn Point bundle is not release {version}')
+    if release.get('channel', 'main') != want:
+        raise RuntimeError(f'Spawn Point bundle {version} is not a {want} release')
     files = release.get('files')
     if not isinstance(files, dict) or not files:
         raise RuntimeError('Spawn Point bundle lists no files')
@@ -711,7 +739,7 @@ def stage_point(manifest):
             os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
             with archive.extractfile(member) as source, open(out, 'xb') as sink:
                 shutil.copyfileobj(source, sink)
-    check_point_tree(tree, manifest['version'])
+    check_point_tree(tree, manifest['version'], manifest.get('channel', 'main'))
     os.unlink(part)
     write_json(P(UPDATE_DIR + '/point-staged.json'), manifest, 0o600)
 
@@ -720,7 +748,8 @@ def install_point(staged):
     """Copy the staged files into place (each by atomic rename), drop files the
     previous release had and this one doesn't, then run the release's hook."""
     tree = P(UPDATE_DIR + '/point-new')
-    release = check_point_tree(tree, staged['version'])
+    want = staged.get('channel', 'main')
+    release = check_point_tree(tree, staged['version'], want)
     old = installed_point().get('files', {})
     for rel, meta in sorted(release['files'].items()):
         destination = P('/' + rel)
@@ -741,7 +770,7 @@ def install_point(staged):
     if os.path.isfile(hook):
         run('bash', hook, capture=False, timeout=1800)
     run('sync')
-    write_json(P(POINT_RELEASE), {'version': release['version'], 'files': release['files'],
+    write_json(P(POINT_RELEASE), {'version': release['version'], 'channel': want, 'files': release['files'],
                                   'installed_at': now()})
     run('systemctl', 'daemon-reload', check=False)
     rmtree(tree)
@@ -836,8 +865,12 @@ def cmd_check(values, download=None):
     else:
         source, url, reader = 'none', '', None
     spawn = {'current': current, 'available': None, 'staged': False, 'source': source}
-    point = {'current': installed_point().get('version'), 'available': None, 'staged': False,
-             'source': 'signed' if values['POINT_FEED_URL'] and values['POINT_UPDATES'] == 'yes' else 'none'}
+    want = channel()
+    feed = values[CHANNELS[want]]
+    installed = installed_point()
+    point = {'current': installed.get('version'), 'available': None, 'staged': False, 'channel': want,
+             'installed_channel': installed.get('channel', 'main'),
+             'source': 'signed' if feed and values['POINT_UPDATES'] == 'yes' else 'none'}
     messages, errors = [], []
     status('update', state='checking', message='checking for updates', error=None, spawn=spawn, point=point, auto=auto)
     if not url:
@@ -860,10 +893,12 @@ def cmd_check(values, download=None):
             errors.append(str(error))
     if point['source'] == 'signed':
         try:
-            manifest = read_point_manifest(values['POINT_FEED_URL'])
+            manifest = read_point_manifest(feed, want)
             hold = read_json(P(HOLD)) or {}
-            have = version_tuple(point['current']) or (0, 0, 0)
-            if version_tuple(manifest['version']) <= have:
+            have = point_version(point['current']) or (0, 0, 0, 0, 0)
+            # Moving to the other branch installs its release whatever the version.
+            moving = point['installed_channel'] != want
+            if not moving and point_version(manifest['version']) <= have:
                 messages.append(f'Spawn Point {point["current"]} is up to date')
             elif hold.get('point_version') == manifest['version']:
                 point['held'] = True
@@ -915,7 +950,8 @@ def cmd_apply(values, include_spawn=True, fetched=False):
             errors.append(str(error))
             status('update', spawn={'current': installed_spawn_version(), 'staged': False})
     point = read_json(P(UPDATE_DIR + '/point-staged.json'))
-    if not (point and values['POINT_UPDATES'] == 'yes' and os.path.isdir(P(UPDATE_DIR + '/point-new'))):
+    if not (point and values['POINT_UPDATES'] == 'yes' and os.path.isdir(P(UPDATE_DIR + '/point-new'))
+            and point.get('channel', 'main') == channel()):
         point = None
     lines = []
     if values['SYSTEM_UPDATES'] == 'yes':
@@ -933,7 +969,8 @@ def cmd_apply(values, include_spawn=True, fetched=False):
         errors.append(str(error))
         status('update', system={'rebootRequired': True})
     if point and installed_point().get('version') == point['version']:
-        status('update', point={'current': point['version'], 'available': None, 'staged': False})
+        status('update', point={'current': point['version'], 'available': None, 'staged': False,
+                                'installed_channel': point.get('channel', 'main')})
     if finished:
         done.extend(finished + ['restart to finish'])
         status('update', system={'rebootRequired': True, 'held': False, **({'pending': 0} if 'system updated' in finished else {})})
@@ -957,13 +994,27 @@ def cmd_auto(values):
 
 
 def cmd_set(values, args):
+    if len(args) == 1 and re.fullmatch(r'channel-(main|dev)', args[0]):
+        chosen = read_json(P(PREFS), {})
+        chosen = chosen if isinstance(chosen, dict) else {}
+        chosen['channel'] = args[0].split('-', 1)[1]
+        write_json(P(PREFS), chosen)
+        log(f'following the Spawn Point {chosen["channel"]} branch')
+        status('update', point={'channel': chosen['channel']})
+        try:
+            with Lock():
+                return cmd_check(values)
+        except Refused as refusal:
+            status('update', notice=str(refusal))
+            return 0
     match = re.fullmatch(r'(download|install|restart)-(on|off)', args[0]) if len(args) == 1 else None
     if not match:
-        print('usage: set download|install|restart-on|off', file=sys.stderr)
+        print('usage: set download|install|restart-on|off | channel-main|channel-dev', file=sys.stderr)
         return 2
     # Only what was chosen here is stored; the rest keeps following update.conf.
     chosen = read_json(P(PREFS), {})
-    chosen = {k: v for k, v in chosen.items() if k in AUTO and isinstance(v, bool)} if isinstance(chosen, dict) else {}
+    chosen = {k: v for k, v in chosen.items() if (k in AUTO and isinstance(v, bool)) or k == 'channel'} \
+        if isinstance(chosen, dict) else {}
     chosen[match[1]] = match[2] == 'on'
     write_json(P(PREFS), chosen)
     status('update', auto=prefs(values))

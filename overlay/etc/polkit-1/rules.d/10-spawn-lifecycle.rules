@@ -1,6 +1,6 @@
 // Spawn Point lifecycle: the kiosk account may *start* exactly these root
 // units (factory reset, update check/apply and its automatic download, install
-// and restart switches, voice and speech setup). systemd passes the unit name and
+// and restart switches and the developer branch choice, voice and speech setup). systemd passes the unit name and
 // verb as action details ("unit", "verb") for
 // org.freedesktop.systemd1.manage-units.
 // Chain: 00-spawn-kiosk.rules hands manage-units on, the 1x feature rules
@@ -15,7 +15,8 @@ polkit.addRule(function(action, subject) {
                  "spawn-voice-setup.service", "spawn-speak-setup.service",
                  "spawn-update-set@download-on.service", "spawn-update-set@download-off.service",
                  "spawn-update-set@install-on.service", "spawn-update-set@install-off.service",
-                 "spawn-update-set@restart-on.service", "spawn-update-set@restart-off.service"];
+                 "spawn-update-set@restart-on.service", "spawn-update-set@restart-off.service",
+                 "spawn-update-set@channel-main.service", "spawn-update-set@channel-dev.service"];
     if (action.lookup("verb") !== "start" || units.indexOf(action.lookup("unit")) < 0) return;
     // Same check as 00-spawn-kiosk.rules: QuickShell runs as a systemd user
     // service outside session-N.scope, so check its user's active local session.

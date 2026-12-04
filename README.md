@@ -85,6 +85,8 @@ Settings → Updates has three switches under **automatic updates**:
 - **auto install** (on): the Sunday-morning run installs. Off, updates install only from the menu.
 - **auto restart** (off): on, the console restarts by itself after an install that needs it (system packages or Spawn Point). It doesn't restart after a failed install. A Spawn-only update never needs one.
 
+Under **developer**, **update branch** switches Spawn Point between **main** (releases) and **dev** (test builds from the `dev` branch, which can break things). Switching checks the chosen branch straight away; **install updates** then moves the console to it, including back to an older main release.
+
 ## Troubleshooting
 
 - **No picture or no Spawn window after install:** check the PC has a supported GPU (recent Intel, AMD or NVIDIA).

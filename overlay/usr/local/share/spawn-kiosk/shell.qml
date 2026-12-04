@@ -102,7 +102,8 @@ ShellRoot {
     readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service", "spawn-voice-setup.service", "spawn-speak-setup.service",
         "spawn-diagnostics.service", "spawn-factory-reset@keep-wifi.service", "spawn-factory-reset@full.service",
         "spawn-update-set@download-on.service", "spawn-update-set@download-off.service", "spawn-update-set@install-on.service",
-        "spawn-update-set@install-off.service", "spawn-update-set@restart-on.service", "spawn-update-set@restart-off.service"]
+        "spawn-update-set@install-off.service", "spawn-update-set@restart-on.service", "spawn-update-set@restart-off.service",
+        "spawn-update-set@channel-main.service", "spawn-update-set@channel-dev.service"]
     // The automatic download / install / restart choices (root-owned, read only).
     readonly property string updatePrefsPath: "/var/lib/spawn-point/update-prefs.json"
     // Output volume: the only writer of the sink's volume and mute.
@@ -460,6 +461,11 @@ ShellRoot {
         const value = typeof chosen[name] === "boolean" ? chosen[name] : reported[name];
         return typeof value === "boolean" ? value : name !== "restart";
     }
+    // Developer setting: the Spawn Point branch followed (main or dev).
+    function updateBranch(): string {
+        const chosen = (updatePrefs || {}).channel || ((updateStatus || {}).point || {}).channel;
+        return chosen === "dev" ? "dev" : "main";
+    }
     function autoSummary(): string {
         return (autoUpdate("download") ? "the console checks every few hours and downloads what it finds. "
                                        : "the console checks every few hours; updates download when you install them. ")
@@ -600,7 +606,7 @@ ShellRoot {
         const lines = [];
         const version = (part, name) => part.current ? name + "  " + part.current + (part.available && part.available !== part.current ? "  →  " + part.available : "  (latest)") : "";
         if (spawn.current) lines.push(version(spawn, "spawn"));
-        if (point.current || point.available) lines.push(version(point, "spawn point"));
+        if (point.current || point.available) lines.push(version(point, "spawn point" + (point.installed_channel === "dev" ? " (dev)" : "")));
         if (system.pending !== undefined && system.pending !== null) lines.push("system  " + (Number(system.pending) > 0 ? system.pending + " updates waiting" : "up to date"));
         if (busyState(u) && u.message) lines.push(u.message + "…");
         if (updateNeedsRestart) lines.push("restart the console to finish updating.");
@@ -883,6 +889,11 @@ ShellRoot {
             r.push({ key: "auto-restart", label: "auto restart", kind: "toggle", value: autoUpdate("restart"),
                      detail: autoUpdate("restart") ? "after installing" : "waits for you" });
             r.push({ kind: "info", label: autoSummary() });
+            r.push({ kind: "section", label: "developer" });
+            r.push({ key: "update-branch", label: "update branch", kind: "nav", detail: updateBranch() === "dev" ? "dev · test builds" : "main" });
+            r.push({ kind: "info", label: updateBranch() === "dev"
+                ? "this console follows the dev branch: test builds that can break things. switching back to main offers its release here."
+                : "the dev branch gets test builds before they're released. switching offers its latest build here." });
         } else if (page === "system") {
             r.push({ key: "updates", label: "updates", kind: "nav", detail: updateAvailable ? "updates ready" : "" });
             r.push({ kind: "section", label: "diagnostics" });
@@ -967,6 +978,12 @@ ShellRoot {
         case "display-keep": keepDisplay(); return;
         case "display-revert": revertDisplay(); return;
         case "update-check": startUnit("spawn-update-check.service", "checking for updates…"); return;
+        case "update-branch": {
+            if (!confirmed("update-branch")) return;
+            const next = updateBranch() === "dev" ? "main" : "dev";
+            startUnit("spawn-update-set@channel-" + next + ".service", "switching to " + next + ". checking for updates…");
+            return;
+        }
         case "auto-download": case "auto-install": case "auto-restart": {
             const name = row.key.slice(5);
             startUnit("spawn-update-set@" + name + "-" + (autoUpdate(name) ? "off" : "on") + ".service", "saving…");
@@ -1436,7 +1453,8 @@ ShellRoot {
     })
     readonly property var pendingTitles: ({
         reboot: "ready to restart?", poweroff: "ready to shut down?", "reset-console": "reset this console?",
-        "reset-go": "erase and restart?", "update-apply": "install updates now?", "update-restart": "restart to finish updating?"
+        "reset-go": "erase and restart?", "update-apply": "install updates now?", "update-restart": "restart to finish updating?",
+        "update-branch": "switch update branch?"
     })
 
     // One row of a menu list. The quick panel's ListView sets quick: true.
