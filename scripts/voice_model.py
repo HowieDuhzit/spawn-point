@@ -1,8 +1,11 @@
-"""The voice-prompt wake-word model, fetched once into vendor/ and checked.
+"""The voice-prompt wake-word model and the speech model, fetched once into
+vendor/ and checked.
 
-The URL, name and SHA-256 are pinned in the overlay's voice/model.json (the
-same pin spawn-voice-setup uses on a console). prepare.py puts the unpacked
-model in the ISO payload at /opt/spawn-voice/model; tests use it too.
+The URLs, names and SHA-256s are pinned in the overlay's voice/model.json and
+speech/model.json (the same pins spawn-voice-setup uses on a console).
+prepare.py puts the unpacked wake-word model in the ISO payload at
+/opt/spawn-voice/model and the speech model at /opt/spawn-speak/tiny-voca.gguf;
+tests use them too.
 """
 import hashlib
 import json
@@ -13,6 +16,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PIN = ROOT / 'overlay/usr/local/share/spawn-kiosk/voice/model.json'
+SPEECH_PIN = ROOT / 'overlay/usr/local/share/spawn-kiosk/speech/model.json'
 
 
 def pin():
@@ -51,5 +55,25 @@ def fetch():
     return model
 
 
+def fetch_speech():
+    """The speech model file under vendor/, downloading it if needed."""
+    p = json.loads(SPEECH_PIN.read_text())
+    vendor = ROOT / 'vendor'
+    model = vendor / p['name']
+    if model.is_file() and hashlib.sha256(model.read_bytes()).hexdigest() == p['sha256']:
+        return model
+    vendor.mkdir(exist_ok=True)
+    tmp = model.with_suffix('.part')
+    with urllib.request.urlopen(p['url'], timeout=120) as response, tmp.open('wb') as out:
+        shutil.copyfileobj(response, out)
+    if hashlib.sha256(tmp.read_bytes()).hexdigest() != p['sha256']:
+        tmp.unlink()
+        raise SystemExit(f'speech model download does not match its pinned SHA-256 ({p["url"]})')
+    tmp.chmod(0o644)
+    tmp.rename(model)
+    return model
+
+
 if __name__ == '__main__':
     print(fetch())
+    print(fetch_speech())

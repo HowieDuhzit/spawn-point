@@ -70,6 +70,8 @@ ShellRoot {
     readonly property var powerHelper: ["/usr/local/lib/spawn-kiosk/spawn-power"]
     readonly property var microphoneHelper: ["/usr/local/lib/spawn-kiosk/spawn-microphone"]
     readonly property var voiceHelper: ["/usr/local/lib/spawn-kiosk/spawn-voice-switch"]
+    // Spoken notices, menu reading and the speaking voice.
+    readonly property var speakHelper: ["/usr/local/lib/spawn-kiosk/spawn-speak-switch"]
     readonly property var accountHelper: ["/usr/local/bin/spawn-account"]
     property var accountState: ({ phase: "idle", browser_open: false })
     function refreshAccount(): void { if (!accountPoll.running) accountPoll.running = true; }
@@ -83,7 +85,7 @@ ShellRoot {
     // Where the root helpers write their status JSON (read only).
     readonly property string statusDir: "/run/spawn-point"
     readonly property int displayConfirmSeconds: 15
-    readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service", "spawn-voice-setup.service",
+    readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service", "spawn-voice-setup.service", "spawn-speak-setup.service",
         "spawn-diagnostics.service", "spawn-factory-reset@keep-wifi.service", "spawn-factory-reset@full.service"]
     // Output volume: the only writer of the sink's volume and mute.
     function setVolume(node, value: real, unmute: bool): void {
@@ -97,6 +99,8 @@ ShellRoot {
         refreshAccount();
         if (opened) { scene.forceActiveFocus(); setQuick(false); }
         else { stopScanning(); stack = ["main"]; savedSelection = []; }
+        // Menu reading starts over each time the menu opens.
+        lastSpoken = "";
     }
     onPageChanged: {
         selected = firstSelectable(); pending = ""; errorText = "";
@@ -143,6 +147,11 @@ ShellRoot {
         return true;
     }
     function showToast(text: string): void {
+        showQuietToast(text);
+        speak(text, "notice");
+    }
+    // A toast that is never spoken, for things Spawn itself would hear.
+    function showQuietToast(text: string): void {
         toastText = text; toastTimer.restart();
         if (opened) statusText = text;
     }
@@ -469,12 +478,87 @@ ShellRoot {
     // Each event the daemon writes carries its time, so every new one lands here.
     onVoiceStatusChanged: {
         const v = voiceStatus || {};
-        if (v.event === "holding") showToast("listening · talk to spawn");
+        // Quiet: anything said now would go to Spawn with the player's words.
+        if (v.event === "holding") showQuietToast("listening · talk to spawn");
+        if (voiceOn && v.event === "error" && v.code === "window") showToast("spawn isn't open · voice prompts need it");
+        if (voiceOn && v.event === "error" && v.code === "mic") showToast("voice prompts: no microphone");
         // Packages or model missing: fetch them once per switch-on.
         if (voiceOn && v.event === "error" && v.code === "setup" && !voiceSetupStarted)
             voiceSetupStarted = startUnit("spawn-voice-setup.service", "setting up voice prompts…");
     }
-    onVoiceSetupChanged: if (voiceOn && voiceSetupStarted && voiceSetup && voiceSetup.state === "ready") setVoice(true)
+    onVoiceSetupChanged: if (voiceOn && voiceSetupStarted && voiceSetup && voiceSetup.state === "ready") { setVoice(true); speak("voice prompts are ready", "notice"); }
+
+    // ---- speech (tiny-voca, spawn-speak) -------------------------------------
+    // Spoken notices and menu reading, each on while its flag exists in
+    // ~/.config/spawn-point (spawn-speak-switch); spawn-speak.service runs while
+    // either is on and takes one JSON line per utterance on speak.sock. A
+    // console missing node or the model gets them from spawn-speak-setup.service.
+    property bool speakNotices: false
+    property bool speakMenu: false
+    property string speakVoice: "M2"
+    readonly property bool speechOn: speakNotices || speakMenu
+    property bool speechSetupStarted: false
+    readonly property var speakStatus: readJson(speakFile)
+    readonly property var speechSetup: readJson(speechSetupFile)
+    readonly property var speakVoices: ({ M2: "male", F2: "female" })
+    // What the screen shows, as it should sound.
+    function spoken(text: string): string {
+        return String(text).replace(/ · /g, ". ").replace(/[‹›●○…]/g, " ").replace(/↔/g, " or ").replace(/L3 \+ R3/g, "both sticks")
+            .replace(/(\d)×/g, "$1 times").replace(/\s+/g, " ").trim();
+    }
+    function speak(text: string, kind: string): void {
+        if (!(kind === "menu" ? speakMenu : speakNotices) || !speakLink.connected) return;
+        const line = spoken(text);
+        if (!line) return;
+        speakLink.write(JSON.stringify({ text: line, kind: kind, voice: speakVoice }) + "\n"); speakLink.flush();
+    }
+    function setSpeak(kind: string, on: bool): void {
+        if (kind === "menu") speakMenu = on; else speakNotices = on;
+        speechSetupStarted = false;
+        speakJob.command = root.speakHelper.concat([kind, on ? "on" : "off"]);
+        speakJob.running = true;
+    }
+    function setSpeakVoice(voice: string): void {
+        speakVoice = voice;
+        speakVoiceJob.command = root.speakHelper.concat(["voice", voice]);
+        speakVoiceJob.running = true;
+    }
+    function speechDetail(): string {
+        const v = speakStatus || {}, s = speechSetup || {};
+        if (!speechOn) return "";
+        if (s.state === "working") return s.message || "setting up speech…";
+        if (s.state === "failed" && v.code === "setup") return s.message || "speech setup failed. try again.";
+        if (v.event === "error" && v.code === "setup") return "setting up speech…";
+        if (v.event === "error") return v.message || "speech hit a problem";
+        if (!speakLink.connected) return "starting…";
+        return "";
+    }
+    onSpeakStatusChanged: {
+        const v = speakStatus || {};
+        if (speechOn && v.event === "error" && v.code === "setup" && !speechSetupStarted)
+            speechSetupStarted = startUnit("spawn-speak-setup.service", "setting up speech…");
+    }
+    onSpeechSetupChanged: if (speechOn && speechSetupStarted && speechSetup && speechSetup.state === "ready") { setSpeak("notices", speakNotices); }
+    // Menu reading: the focused row, a moment after focus settles, and again
+    // when what it says changes (a toggle flipped, a slider moved).
+    property string lastSpoken: ""
+    function rowSpeech(row): string {
+        if (!row || !selectable(row)) return "";
+        const armed = !!pending && pending === row.key;
+        let value = "";
+        if (row.kind === "toggle") value = row.value ? "on" : "off";
+        else if (row.kind === "slider") value = row.display || percent(row.value || 0);
+        else if (row.kind === "cycle") value = row.display || String(row.value);
+        else if (row.kind === "choice") value = row.value ? "selected" : "";
+        return [armed ? "press again to confirm" : "", row.label, value, row.detail || ""].filter(x => x).join(", ");
+    }
+    readonly property string focusSpeech: !speakMenu ? "" : quickOpen ? rowSpeech(quickRows[quickSelected]) : opened ? rowSpeech(rows[selected]) : ""
+    onFocusSpeechChanged: menuSpeakTimer.restart()
+    onErrorTextChanged: if (errorText) speak(errorText, "menu")
+    Timer {
+        id: menuSpeakTimer; interval: 140
+        onTriggered: if (root.focusSpeech && root.focusSpeech !== root.lastSpoken) { root.lastSpoken = root.focusSpeech; root.speak(root.focusSpeech, "menu"); }
+    }
     onUpdateNeedsRestartChanged: if (updateNeedsRestart) showToast("updates installed · press guide to restart")
     function updateSummary(): string {
         const u = updateStatus;
@@ -547,6 +631,32 @@ ShellRoot {
     Process {
         id: voiceWakeJob
         onExited: (code, status) => { if (code !== 0) root.errorText = "couldn't change the wake word. try again."; }
+    }
+    Socket {
+        id: speakLink
+        path: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/0") + "/spawn-point/speak.sock"
+        // A fresh daemon has said nothing yet: read the focused row again.
+        onConnectedChanged: if (connected) { root.lastSpoken = ""; menuSpeakTimer.restart(); }
+    }
+    // The daemon starts after the switch and can restart; keep reconnecting while speech is on.
+    Timer { interval: 1000; running: root.speechOn && !speakLink.connected; repeat: true; triggeredOnStart: true; onTriggered: speakLink.connected = true }
+    FileView { id: speakFile; path: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/0") + "/spawn-point/speak.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    FileView { id: speechSetupFile; path: root.statusDir + "/speech-setup.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    Timer { interval: 2000; repeat: true; running: root.speechOn; onTriggered: { speakFile.reload(); speechSetupFile.reload(); } }
+    Process {
+        id: speakJob
+        onExited: (code, status) => { if (code !== 0 && root.speechOn) root.errorText = "speech didn't start. try again."; }
+    }
+    Process {
+        id: speakVoiceJob
+        onExited: (code, status) => { if (code !== 0) root.errorText = "couldn't change the voice. try again."; }
+    }
+    Process {
+        id: speakProbe
+        stdout: StdioCollector { onStreamFinished: {
+            try { const st = JSON.parse(this.text); root.speakNotices = st.notices === true; root.speakMenu = st.menu === true; root.speakVoice = st.voice === "F2" ? "F2" : "M2"; } catch (e) { }
+        } }
+        Component.onCompleted: { speakProbe.command = root.speakHelper.concat(["state"]); speakProbe.running = true; }
     }
     FileView { id: wakeWordsFile; path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"; blockLoading: true; printErrors: false }
     Process {
@@ -650,6 +760,11 @@ ShellRoot {
                 r.push({ key: "voice-wake", label: "wake word", kind: "cycle", options: wakeWords.wake_words.map(w => w.id),
                          value: voiceWakeId, display: "\"" + voiceSay() + "\"" });
             r.push({ kind: "info", label: voiceDetail() });
+            r.push({ kind: "section", label: "speech" });
+            r.push({ key: "speak-notices", label: "spoken notices", kind: "toggle", value: speakNotices, detail: "reads notices out loud" });
+            r.push({ key: "speak-menu", label: "read menus aloud", kind: "toggle", value: speakMenu, detail: "says each item as you move" });
+            r.push({ key: "speak-voice", label: "speaking voice", kind: "cycle", options: ["M2", "F2"], value: speakVoice, display: speakVoices[speakVoice] });
+            if (speechDetail()) r.push({ kind: "info", label: speechDetail() });
 
         } else if (page === "controller") {
             if (!broker.connected) r.push({ kind: "info", label: "the controller service isn't running. the controller still drives this menu." });
@@ -847,6 +962,8 @@ ShellRoot {
         case "source": Pipewire.preferredDefaultAudioSource = row.node; return;
         case "out-volume": case "in-volume": adjust(row, 1); return;
         case "voice": setVoice(!voiceOn); return;
+        case "speak-notices": setSpeak("notices", !speakNotices); return;
+        case "speak-menu": setSpeak("menu", !speakMenu); return;
         case "mic-record": case "mic-play": case "mic-clear":
             if (micTest.running) return;
             statusText = row.key === "mic-record" ? "recording for four seconds. speak now…" : row.key === "mic-play" ? "playing through your selected output…" : "deleting sample…";
@@ -872,6 +989,7 @@ ShellRoot {
         const i = opts.indexOf(row.value);
         const next = opts[i < 0 ? 0 : (i + dir + opts.length) % opts.length];
         if (row.key === "voice-wake") setVoiceWake(next);
+        else if (row.key === "speak-voice") setSpeakVoice(next);
         else if (row.key.indexOf("power-") === 0) setPowerField(row.field, next);
         else setDraft(row.field, next);
     }

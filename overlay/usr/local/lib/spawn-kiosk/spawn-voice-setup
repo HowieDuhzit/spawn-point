@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Voice prompts setup. Runs as root from spawn-voice-setup.service.
+"""Voice prompts and speech setup. Runs as root from spawn-voice-setup.service
+(voice prompts) or spawn-speak-setup.service (`speech`: spoken notices and
+menu reading).
 
 Consoles installed from the ISO already have everything; this fills in what a
-console that got voice prompts over the air is missing:
-  - the vosk-api and python-webrtcvad packages (pacman -S --needed, from the
-    sync database the last system update left; never a partial -Sy);
-  - the wake-word model, downloaded from the URL pinned in model.json and
-    checked against its pinned SHA-256 before it is unpacked into
-    /opt/spawn-voice/model.
-Progress goes to /run/spawn-point/voice-setup.json: {state, message, time}
-with state working, ready or failed.
+console that got the feature over the air is missing:
+  - its packages (pacman -S --needed, from the sync database the last system
+    update left; never a partial -Sy);
+  - its model, downloaded from the URL pinned in model.json and checked
+    against its pinned SHA-256 before it is put in place: the wake-word model
+    unpacked into /opt/spawn-voice/model, the speech model as
+    /opt/spawn-speak/tiny-voca.gguf.
+Progress goes to /run/spawn-point/voice-setup.json (or speech-setup.json):
+{state, message, time} with state working, ready or failed.
 """
 import hashlib
 import json
@@ -17,53 +20,72 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 import zipfile
 
-PIN = pathlib.Path('/usr/local/share/spawn-kiosk/voice/model.json')
-MODEL = pathlib.Path('/opt/spawn-voice/model')
-STATUS = pathlib.Path('/run/spawn-point/voice-setup.json')
+SHARE = pathlib.Path('/usr/local/share/spawn-kiosk')
+FEATURES = {
+    'voice': {'pin': SHARE / 'voice/model.json', 'model': pathlib.Path('/opt/spawn-voice/model'),
+              'status': pathlib.Path('/run/spawn-point/voice-setup.json'), 'what': 'voice',
+              'size': '40 MB', 'ready': 'voice prompts are ready'},
+    'speech': {'pin': SHARE / 'speech/model.json', 'model': pathlib.Path('/opt/spawn-speak/tiny-voca.gguf'),
+               'status': pathlib.Path('/run/spawn-point/speech-setup.json'), 'what': 'speech',
+               'size': '8 MB', 'ready': 'speech is ready'},
+}
 MAX_BYTES = 100_000_000
+# Set by main() for the feature being set up.
+PIN = MODEL = STATUS = None
+WHAT = 'voice'
 
 
 def status(state, message):
     STATUS.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATUS.with_name('.voice-setup.json')
+    tmp = STATUS.with_name('.' + STATUS.name)
     tmp.write_text(json.dumps({'state': state, 'message': message, 'time': time.time()}))
     tmp.chmod(0o644)
     os.replace(tmp, STATUS)
 
 
 def missing_packages(packages):
-    return [p for p in packages if subprocess.run(['/usr/bin/pacman', '-Q', p], capture_output=True).returncode]
+    """Packages not installed. pacman -T honours provides, so an installed
+    nodejs-lts-* counts as nodejs."""
+    result = subprocess.run(['/usr/bin/pacman', '-T', *packages], capture_output=True, text=True)
+    return result.stdout.split() if result.returncode else []
 
 
 def install_packages(packages):
-    status('working', 'installing voice packages')
+    status('working', f'installing {WHAT} packages')
     env = {**os.environ, 'OMARCHY_UPDATE_PACMAN': '1'}
     result = subprocess.run(['/usr/bin/pacman', '-S', '--needed', '--noconfirm', *packages],
                             env=env, capture_output=True, text=True, timeout=1800)
     if result.returncode:
-        raise RuntimeError('could not install the voice packages. install system updates, then try again.')
+        raise RuntimeError(f'could not install the {WHAT} packages. install system updates, then try again.')
+
+
+def download(pin, into):
+    """The pinned file, checked against its SHA-256, at into/<name>."""
+    path = pathlib.Path(into) / pathlib.PurePosixPath(pin['name']).name
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(pin['url'], timeout=60) as response, path.open('wb') as out:
+        total = 0
+        while chunk := response.read(1 << 20):
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise RuntimeError(f'the {WHAT} model download is larger than expected')
+            digest.update(chunk)
+            out.write(chunk)
+    if digest.hexdigest() != pin['sha256']:
+        raise RuntimeError(f'the {WHAT} model download did not match its checksum')
+    return path
 
 
 def install_model(pin):
-    status('working', 'downloading the voice model (40 MB)')
+    status('working', f'downloading the voice model ({FEATURES["voice"]["size"]})')
     with tempfile.TemporaryDirectory(dir='/opt') as tmp:
-        archive = pathlib.Path(tmp) / 'model.zip'
-        digest = hashlib.sha256()
-        with urllib.request.urlopen(pin['url'], timeout=60) as response, archive.open('wb') as out:
-            total = 0
-            while chunk := response.read(1 << 20):
-                total += len(chunk)
-                if total > MAX_BYTES:
-                    raise RuntimeError('the voice model download is larger than expected')
-                digest.update(chunk)
-                out.write(chunk)
-        if digest.hexdigest() != pin['sha256']:
-            raise RuntimeError('the voice model download did not match its checksum')
+        archive = download({**pin, 'name': 'model.zip'}, tmp)
         status('working', 'unpacking the voice model')
         prefix = pin['name'] + '/'
         with zipfile.ZipFile(archive) as z:
@@ -81,17 +103,36 @@ def install_model(pin):
         unpacked.rename(MODEL)
 
 
-def main():
-    pin = json.loads(PIN.read_text())
+def install_speech_model(pin):
+    status('working', f'downloading the speech model ({FEATURES["speech"]["size"]})')
+    MODEL.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=MODEL.parent) as tmp:
+        path = download(pin, tmp)
+        path.chmod(0o644)
+        os.replace(path, MODEL)
+
+
+def main(argv=None):
+    global PIN, MODEL, STATUS, WHAT
+    argv = sys.argv[1:] if argv is None else argv
+    name = argv[0] if argv else 'voice'
+    if name not in FEATURES:
+        print('usage: spawn-voice-setup [voice|speech]', file=sys.stderr)
+        return 2
+    feature = FEATURES[name]
+    PIN, MODEL, STATUS, WHAT = feature['pin'], feature['model'], feature['status'], feature['what']
     try:
+        pin = json.loads(PIN.read_text())
         if packages := missing_packages(pin['packages']):
             install_packages(packages)
-        if not (MODEL / 'conf/model.conf').is_file():
+        if name == 'voice' and not (MODEL / 'conf/model.conf').is_file():
             install_model(pin)
+        elif name == 'speech' and not MODEL.is_file():
+            install_speech_model(pin)
     except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as e:
-        status('failed', str(e) if isinstance(e, RuntimeError) else f'voice setup failed: {e}')
+        status('failed', str(e) if isinstance(e, RuntimeError) else f'{WHAT} setup failed: {e}')
         return 1
-    status('ready', 'voice prompts are ready')
+    status('ready', feature['ready'])
     return 0
 
 

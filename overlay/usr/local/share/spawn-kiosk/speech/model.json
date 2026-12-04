@@ -1,0 +1,6 @@
+{
+  "name": "tiny-voca-js.gguf",
+  "url": "https://huggingface.co/n4ze3m/tiny-voca/resolve/5fe06641d0afecb3c04bc9faca2cf64d9b2b1600/gguf/tiny-voca-js.gguf",
+  "sha256": "8436ad1c9b57c3533c925588a1b3563f906079a89c081ac0bec9f31ad6e28653",
+  "packages": ["nodejs"]
+}

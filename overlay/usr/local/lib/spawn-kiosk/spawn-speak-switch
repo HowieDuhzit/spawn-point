@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Spoken notices, menu reading and the speaking voice, for the kiosk user (the
+# console overlay's only seam for them). Each is a file in
+# ~/.config/spawn-point, so they survive restarts and a factory reset turns
+# them off; spawn-speak.service runs while either kind of speech is on.
+set -euo pipefail
+dir="$HOME/.config/spawn-point"
+voice="$dir/speak-voice"
+flag() { case "$1" in notices) echo "$dir/speak-notices" ;; menu) echo "$dir/speak-menu" ;; *) return 1 ;; esac; }
+refresh() {
+  if [[ -e $dir/speak-notices || -e $dir/speak-menu ]]; then
+    systemctl --user is-active --quiet spawn-speak.service || systemctl --user restart spawn-speak.service
+  else systemctl --user stop spawn-speak.service; fi
+}
+case "${1:-}" in
+  notices|menu)
+    f=$(flag "$1")
+    case "${2:-}" in
+      on) mkdir -p "$dir"; touch "$f" ;;
+      off) rm -f "$f" ;;
+      *) echo "usage: spawn-speak-switch $1 on|off" >&2; exit 2 ;;
+    esac
+    refresh ;;
+  voice)
+    [[ ${2:-} == M2 || ${2:-} == F2 ]] || { echo "unknown voice: ${2:-}" >&2; exit 2; }
+    mkdir -p "$dir"; printf '%s\n' "$2" >"$voice" ;;
+  state)
+    v=$(cat "$voice" 2>/dev/null || true)
+    [[ $v == M2 || $v == F2 ]] || v=M2
+    printf '{"notices": %s, "menu": %s, "voice": "%s"}\n' \
+      "$([[ -e $dir/speak-notices ]] && echo true || echo false)" "$([[ -e $dir/speak-menu ]] && echo true || echo false)" "$v" ;;
+  *) echo "usage: spawn-speak-switch notices|menu on|off | voice M2|F2 | state" >&2; exit 2 ;;
+esac

@@ -1,0 +1,13 @@
+[Unit]
+Description=Spawn Point speech (spoken notices and menu reading)
+After=spawn-console.service pipewire.service
+# On only while the owner has spoken notices or menu reading on (Settings -> Audio).
+ConditionPathExists=|%h/.config/spawn-point/speak-notices
+ConditionPathExists=|%h/.config/spawn-point/speak-menu
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/node /usr/local/lib/spawn-kiosk/spawn-speak.mjs
+Restart=on-failure
+RestartSec=3
+# Exit 2: node or the speech model missing. Stay stopped until speech setup runs.
+RestartPreventExitStatus=2

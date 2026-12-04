@@ -76,6 +76,8 @@ SEAMS = {
                    'readonly property var microphoneHelper: ' + recorder('microphone')),
     'voice': ('readonly property var voiceHelper: ["/usr/local/lib/spawn-kiosk/spawn-voice-switch"]',
               'readonly property var voiceHelper: ' + recorder('voice')),
+    'speak': ('readonly property var speakHelper: ["/usr/local/lib/spawn-kiosk/spawn-speak-switch"]',
+              'readonly property var speakHelper: ' + recorder('speak')),
 
     'power': ('readonly property var powerCommand: ["/usr/bin/systemctl"]',
               'readonly property var powerCommand: ["/usr/bin/python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])", "' + str(record) + '"]'),
@@ -111,7 +113,7 @@ if left:
 # Every process the fixture can start is built from a swapped seam, or is the
 # read-only address lookup. Detached launches only reach the sign-in pane.
 seam_names = ('root.powerCommand', 'root.unitCommand', 'root.displayHelper', 'root.powerHelper', 'root.microphoneHelper', 'root.accountHelper',
-              'root.voiceHelper')
+              'root.voiceHelper', 'root.speakHelper')
 for rhs in re.findall(r'\.command\s*=\s*([^;\n]+)', qml):
     if not rhs.strip().startswith(seam_names):
         raise SystemExit(f'menu_smoke: process built outside a seam ({rhs.strip()}); refusing to run')
@@ -121,9 +123,9 @@ for literal in re.findall(r'command:\s*(\[[^\]]*\])', qml):
 for target in re.findall(r'execDetached\(\[\s*"([^"]+)"', qml):
     if target != '/usr/local/bin/spawn-browser':
         raise SystemExit(f'menu_smoke: detached launch of {target}; refusing to run')
-# Sockets (controller, ime), the account status file and voice.json only reach
-# the private runtime dir set below.
-if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 4 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', '').replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"', ''):
+# Sockets (controller, ime, speak), the account status file, voice.json and
+# speak.json only reach the private runtime dir set below.
+if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 6 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', '').replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"', ''):
     raise SystemExit('menu_smoke: unexpected socket or file path in the fixture; refusing to run')
 qml = qml.replace('    PanelWindow {', '    FloatingWindow {')
 # The wake-word list is read-only data: read the repo's copy.
@@ -169,6 +171,7 @@ qml = qml.replace('    IpcHandler {', '''    Timer {
 runtime = fixture / 'run'
 (runtime / 'spawn-point').mkdir(parents=True, exist_ok=True)
 (runtime / 'spawn-point' / 'voice.json').unlink(missing_ok=True)
+(runtime / 'spawn-point' / 'speak.json').unlink(missing_ok=True)
 PROFILES = [{'id': 'wasd-platformer', 'name': 'platformer (wasd)', 'match': ['Pixel Run', 'Jump*']},
             {'id': 'twin-stick', 'name': 'twin stick shooter', 'match': 'Arena*'},
             {'id': 'racing', 'name': 'racing (pinned only)', 'match': None}]
@@ -204,6 +207,11 @@ broker = FakeServer('controller.sock', 'state mouse=1 speed=1.50 rumble=1 automo
                     {'profiles?': 'profiles ' + json.dumps(PROFILES) + '\nprofile platformer (wasd)\tauto\n'})
 # Not ready at first, so the keyboard checks below cover the broker fallback.
 ime = FakeServer('ime.sock', '', {'ime hello': 'ime ready 0\n'})
+# A fake speech daemon: records what the overlay asks it to say.
+speaker = FakeServer('speak.sock', '', {})
+def said(kind=None):
+    lines = [json.loads(l) for l in speaker.received]
+    return [l for l in lines if kind is None or l['kind'] == kind]
 received, broker_say = broker.received, broker.say
 env = dict(os.environ, QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', XDG_RUNTIME_DIR=str(runtime))
 log = (root / 'logs/menu-smoke.log').open('w')
@@ -437,6 +445,48 @@ try:
     wait(lambda: ['off'] in seam_calls('voice'), 'voice off via the seam')
     wait(lambda: 'the microphone is only used for voice while this is on' in labels(), 'voice rows (off again)')
 
+    # Speech (Settings > Audio): both kinds off by default, nothing sent to the
+    # speech daemon. Toggles and the voice go through the speak seam only. Menu
+    # reading says the focused row once focus settles, again only when what it
+    # says changes; notices go out with the chosen voice; the voice-prompt
+    # "listening" toast stays quiet (Spawn would hear it). A setup error starts
+    # the root setup unit once.
+    assert seam_calls('speak') == [['state']] and said() == [], (seam_calls('speak'), said())
+    goto('speak-menu'); call('input', 'accept')
+    wait(lambda: ['menu', 'on'] in seam_calls('speak'), 'menu reading on via the seam')
+    wait(lambda: said('menu') and said('menu')[-1]['text'] == 'read menus aloud, on, says each item as you move', 'focused row read out')
+    assert said('menu')[-1]['voice'] == 'M2'
+    call('input', 'down')
+    wait(lambda: said('menu')[-1]['text'] == 'speaking voice, male', 'next row read out')
+    call('input', 'right')
+    wait(lambda: ['voice', 'F2'] in seam_calls('speak'), 'voice via the seam')
+    wait(lambda: said('menu')[-1] == {'text': 'speaking voice, female', 'kind': 'menu', 'voice': 'F2'}, 'new value read out in the new voice')
+    shot('audio-speech')
+    count = len(said('menu')); time.sleep(.6)
+    assert len(said('menu')) == count, ('an unchanged row is not repeated', said('menu')[count:])
+    call('input', 'up'); call('input', 'up')
+    goto('speak-notices'); call('input', 'accept')
+    wait(lambda: ['notices', 'on'] in seam_calls('speak'), 'spoken notices on via the seam')
+    broker_say('toast controller connected · tap guide for quick settings')
+    wait(lambda: said('notice') and said('notice')[-1] == {'text': 'controller connected. tap guide for quick settings', 'kind': 'notice', 'voice': 'F2'}, 'notice spoken')
+    voice_event({'event': 'holding'})
+    wait(lambda: call('toast') == 'listening · talk to spawn', 'voice listening notice again')
+    time.sleep(.4)
+    assert not [l for l in said('notice') if 'listening' in l['text']], said('notice')
+    speak_file = runtime / 'spawn-point' / 'speak.json'
+    tmp = speak_file.with_name('.speak-tmp'); tmp.write_text(json.dumps({'event': 'error', 'code': 'setup', 'at': time.time()})); os.replace(tmp, speak_file)
+    wait(lambda: ['spawn-speak-setup.service'] in seam_calls('unit'), 'speech setup unit started')
+    write_status('speech-setup.json', json.dumps({'state': 'working', 'message': 'downloading the speech model (8 MB)'}))
+    wait(lambda: 'downloading the speech model' in labels(), 'speech setup progress row')
+    write_status('speech-setup.json', json.dumps({'state': 'ready', 'message': 'speech is ready'}))
+    wait(lambda: seam_calls('speak').count(['notices', 'on']) == 2, 'speech restarted after setup')
+    assert seam_calls('unit').count(['spawn-speak-setup.service']) == 1, 'speech setup starts once'
+    goto('speak-notices'); call('input', 'accept')
+    goto('speak-menu'); call('input', 'accept')
+    wait(lambda: ['notices', 'off'] in seam_calls('speak') and ['menu', 'off'] in seam_calls('speak'), 'speech off via the seam')
+    count = len(said()); broker_say('toast quiet now'); time.sleep(.5)
+    assert len(said()) == count, ('nothing is spoken with speech off', said()[count:])
+
     # Controller: battery, automatic switching, rumble, game profiles (all over the fake broker).
     broker_say('battery Fixture Pad\t80\t0'); broker_say('battery Spare Pad\t-1\t1'); broker_say('gamemode auto\t0')
     assert is_true(call('openPage', 'controller'))
@@ -604,11 +654,11 @@ try:
     assert not errors, errors
     assert call('isOpen') in ('false', '0')
     assert is_true(call('open')) and call('close') in ('false', '0')
-    broker.close(); ime.close()
+    broker.close(); ime.close(); speaker.close()
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
           'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/game toggle + L3+R3 tip, diagnostics/status files, '
           'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
-          'low-battery toast, controller Select cancels sign-in, voice prompts toggle/setup/listening notice, keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
+          'low-battery toast, controller Select cancels sign-in, voice prompts toggle/setup/listening notice, speech (menu reading, spoken notices, voice, quiet listening toast, setup), keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:
     process.terminate()
     try: process.wait(timeout=5)

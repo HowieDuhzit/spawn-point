@@ -1,5 +1,6 @@
 """Static integration checks that fail on lost patches or host cache exposure."""
 import ast
+import hashlib
 import pathlib
 import subprocess
 root = pathlib.Path(__file__).resolve().parents[1]
@@ -104,8 +105,14 @@ assert '@SPAWN_CLASS@' not in (payload_root / 'usr/local/share/spawn-kiosk/hyprl
 assert "'minisign'," in (root / 'scripts/prepare.py').read_text()
 # Voice prompts: packages in the install set (checked in the built package
 # list), the pinned model preinstalled where spawn-voice looks for it.
-assert ' minisign vosk-api python-webrtcvad >> /tmp/spawn-base.packages' in (root / 'upstream/builder/build-iso.sh').read_text()
+assert ' minisign vosk-api python-webrtcvad nodejs >> /tmp/spawn-base.packages' in (root / 'upstream/builder/build-iso.sh').read_text()
 assert (staged / 'opt/spawn-voice/model/conf/model.conf').is_file() and (staged / 'opt/spawn-voice/model/am/final.mdl').stat().st_size > 1_000_000
 assert 'usr/local/lib/spawn-kiosk/spawn-voice' in ota_release['files'] and 'etc/systemd/user/spawn-voice.service' in ota_release['files']
+# Speech: node from the package list above, the pinned model where spawn-speak
+# looks for it, and the daemon with its vendored runtime in the OTA release.
+speech_pin = _json.loads((root / 'overlay/usr/local/share/spawn-kiosk/speech/model.json').read_text())
+assert hashlib.sha256((staged / 'opt/spawn-speak/tiny-voca.gguf').read_bytes()).hexdigest() == speech_pin['sha256']
+assert {'usr/local/lib/spawn-kiosk/spawn-speak.mjs', 'usr/local/lib/spawn-kiosk/tiny-voca/tiny-voca.js',
+        'usr/local/lib/spawn-kiosk/tiny-voca/dizione/engine.js', 'etc/systemd/user/spawn-speak.service'} <= set(ota_release['files'])
 assert 'spawn-update-check.timer' in (payload_root / 'usr/local/share/spawn-kiosk/target.d/30-lifecycle.sh').read_text()
-print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts payload')
+print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts and speech payload')

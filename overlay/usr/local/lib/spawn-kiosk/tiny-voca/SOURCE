@@ -1,0 +1,5 @@
+tiny-voca's plain-JavaScript runtime (js/tiny-voca.js, js/text.js and
+js/dizione/), copied unchanged from https://github.com/n4ze3m/tiny-voca at
+commit b1088725a65b55253ff225bff693a2929ed95c71. Apache License 2.0, see
+LICENSE. The model it reads (tiny-voca-js.gguf, same license) is pinned in
+/usr/local/share/spawn-kiosk/speech/model.json.

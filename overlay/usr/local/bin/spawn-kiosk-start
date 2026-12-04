@@ -6,4 +6,4 @@ systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service
 # The overlay, controller broker, input method, idle monitor, voice prompts
 # (only when switched on) and Spawn itself.
 # spawn-ime exits cleanly (and stays stopped) if the compositor lacks input-method-v2.
-systemctl --user restart spawn-console.service spawn-gamepad.service spawn-ime.service spawn-idle.service spawn-voice.service spawn-app.service
+systemctl --user restart spawn-console.service spawn-gamepad.service spawn-ime.service spawn-idle.service spawn-voice.service spawn-speak.service spawn-app.service

@@ -47,7 +47,9 @@ extra = ['mesa', 'lib32-mesa', 'vulkan-intel', 'vulkan-radeon',
          # Verifies signed Spawn Point OTA releases (spawn-update).
          'minisign',
          # Voice prompts (spawn-voice): the offline recognizer and speech detector.
-         'vosk-api', 'python-webrtcvad']
+         'vosk-api', 'python-webrtcvad',
+         # Spoken notices and menu reading (spawn-speak runs on node).
+         'nodejs']
 anchor = 'cp "${base_pkg_lists[0]}" "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.packages"'
 addition = '''# Spawn kiosk: retain Omarchy base and include the native runtime/GPU stack.
 # omarchy-hyprland-titlebars pins an exact Hyprland the repos no longer ship;
@@ -136,8 +138,11 @@ for item in [staging / 'opt/spawn', *(staging / 'opt/spawn').rglob('*')]:
 
 # Voice prompts: the pinned wake-word model, preinstalled so the toggle works
 # offline (consoles updated over the air fetch it with spawn-voice-setup).
-from voice_model import fetch as fetch_voice_model
+from voice_model import fetch as fetch_voice_model, fetch_speech
 shutil.copytree(fetch_voice_model(), staging / 'opt/spawn-voice/model')
+# Speech: the pinned tiny-voca model, likewise (spawn-voice-setup speech).
+(staging / 'opt/spawn-speak').mkdir(parents=True)
+shutil.copy2(fetch_speech(), staging / 'opt/spawn-speak/tiny-voca.gguf')
 
 shutil.copy2(ROOT / 'scripts/configure-target.sh', staging / 'configure-target.sh')
 # Spawn Point boot splash: Omarchy's pinned Plymouth script and assets with the

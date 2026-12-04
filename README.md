@@ -48,6 +48,10 @@ The menu also has **Settings** for Wi-Fi, Bluetooth, audio, the controller, the 
 
 Turn on **Settings → Audio → voice prompts**, then say **"Hey Savi"** and describe what you want. Prefer a different wake word? Change **wake word** just below it: "hey savi", "hey spawn", "okay spawn", "hey computer" or "hey buddy". Spawn Point holds Spawn's talk button while you speak and lets go when you stop. Listening for "Hey Savi" happens entirely on the console and nothing is recorded or sent until you say it; after that, Spawn hears you exactly as if you had held its talk button. The microphone is only used for this while the setting is on. It needs a microphone (a USB mic, a headset, or one paired over Bluetooth).
 
+### Spoken notices and menus
+
+Under **Settings → Audio → speech**, turn on **spoken notices** to hear notices out loud (updates ready, a controller's battery running low, voice prompt problems), and **read menus aloud** to hear each menu item and its setting as you move. **Speaking voice** picks a male or female voice. The speech is made on the console by [tiny-voca](https://github.com/n4ze3m/tiny-voca); nothing is sent anywhere. While voice prompts are holding Spawn's talk button, the console stays quiet so Spawn only hears you.
+
 ## Updates
 
 Spawn Point checks for updates every few hours: Spawn itself, Spawn Point and the system. When some are ready, a notice appears and the menu shows **install updates**. They also install by themselves on Sunday mornings. If the console fails to start after an update, it rolls itself back.

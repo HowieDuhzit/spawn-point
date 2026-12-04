@@ -63,6 +63,16 @@ def is_wake(text, phrases):
     return any(f' {p} ' in padded for p in phrases)
 
 STATUS = None  # set in main() unless --input
+# spawn-speak keeps this while the console talks: a wake word from the
+# speakers (reading out the wake-word setting, say) is not the player's.
+SPEAKING = None
+
+
+def console_speaking():
+    try:
+        return time.time() - os.stat(SPEAKING).st_mtime < 120
+    except (OSError, TypeError):
+        return False
 
 
 def emit(event, **fields):
@@ -184,7 +194,7 @@ def read_frame(stream):
 
 
 def main():
-    global STATUS
+    global STATUS, SPEAKING
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--silence-ms', type=int, default=1200, help='release after this much silence')
     p.add_argument('--start-timeout-ms', type=int, default=4000, help='release if no speech follows the wake word')
@@ -198,6 +208,8 @@ def main():
     p.add_argument('--input', help='read raw 16 kHz s16le mono audio from a file instead of the mic (tests)')
     args = p.parse_args()
 
+    if os.environ.get('XDG_RUNTIME_DIR'):
+        SPEAKING = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'spawn-point', 'speaking')
     if not args.input and os.environ.get('XDG_RUNTIME_DIR'):
         os.makedirs(os.path.join(os.environ['XDG_RUNTIME_DIR'], 'spawn-point'), mode=0o700, exist_ok=True)
         STATUS = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'spawn-point', 'voice.json')
@@ -248,6 +260,8 @@ def main():
                 if not is_wake(text, phrases):
                     continue
                 vosk.reset()
+                if console_speaking():
+                    continue
                 emit('wake', heard=text)
                 if not args.dry_run and not spawn_open():
                     emit('error', code='window', message='Spawn is not open')

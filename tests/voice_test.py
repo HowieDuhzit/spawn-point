@@ -78,23 +78,25 @@ def model_zip(name, extra=None):
     return buf.getvalue()
 
 
-def run_setup(installed, archive, sha=None, pacman_rc=0):
+def run_setup(installed, archive, sha=None, pacman_rc=0, feature='voice', pin=pin):
     with tempfile.TemporaryDirectory() as tmp:
         t = pathlib.Path(tmp)
         setup = load(SETUP)
         (t / 'model.json').write_text(json.dumps({**pin, 'sha256': sha or hashlib.sha256(archive).hexdigest()}))
-        setup.PIN, setup.MODEL, setup.STATUS = t / 'model.json', t / 'opt/spawn-voice/model', t / 'run/voice-setup.json'
+        model_path = t / ('opt/spawn-voice/model' if feature == 'voice' else 'opt/spawn-speak/tiny-voca.gguf')
+        setup.FEATURES[feature].update(pin=t / 'model.json', model=model_path, status=t / f'run/{feature}-setup.json')
         calls = []
 
         class Done:
-            def __init__(self, rc): self.returncode = rc
+            def __init__(self, rc, stdout=''): self.returncode, self.stdout = rc, stdout
 
         def fake_run(argv, **kwargs):
             calls.append(argv)
-            assert argv[0] == '/usr/bin/pacman' and argv[1] in ('-Q', '-S'), argv
+            assert argv[0] == '/usr/bin/pacman' and argv[1] in ('-T', '-S'), argv
             assert '-Sy' not in argv and '-Syu' not in argv, 'never a partial upgrade'
-            if argv[1] == '-Q':
-                return Done(0 if argv[2] in installed else 1)
+            if argv[1] == '-T':  # prints the unsatisfied ones, rc 127 when any
+                missing = [p for p in argv[2:] if p not in installed]
+                return Done(127 if missing else 0, '\n'.join(missing) + '\n' if missing else '')
             assert kwargs['env']['OMARCHY_UPDATE_PACMAN'] == '1'
             return Done(pacman_rc)
         # Stand-ins on this module only; the shared modules stay untouched.
@@ -102,9 +104,9 @@ def run_setup(installed, archive, sha=None, pacman_rc=0):
         get = lambda url, timeout: (calls.append(['get', url]), io.BytesIO(archive))[1]
         setup.urllib = types.SimpleNamespace(request=types.SimpleNamespace(urlopen=get))
         setup.tempfile = types.SimpleNamespace(TemporaryDirectory=lambda dir: tempfile.TemporaryDirectory(dir=t))
-        rc = setup.main()
+        rc = setup.main([feature])
         state = json.loads(setup.STATUS.read_text())
-        has_model = (setup.MODEL / 'conf/model.conf').is_file()
+        has_model = (model_path / 'conf/model.conf').is_file() if feature == 'voice' else model_path.is_file() and model_path.read_bytes() == archive
         return rc, state, calls, has_model
 
 
@@ -120,6 +122,16 @@ rc, state, _, has_model = run_setup({'vosk-api', 'python-webrtcvad'}, good, sha=
 assert rc == 1 and not has_model and 'checksum' in state['message'], state
 rc, state, _, has_model = run_setup({'vosk-api', 'python-webrtcvad'}, model_zip(pin['name'], extra='../escape'))
 assert rc == 1 and not has_model and 'unexpected file' in state['message'], state
+# Speech: one file, put in place whole, and node from the nodejs package.
+speech_pin = json.loads((ROOT / 'overlay/usr/local/share/spawn-kiosk/speech/model.json').read_text())
+gguf = b'GGUF' + b'x' * 64
+rc, state, calls, has_model = run_setup({'nodejs'}, gguf, feature='speech', pin=speech_pin)
+assert rc == 0 and has_model and state == {**state, 'state': 'ready', 'message': 'speech is ready'} and ['get', speech_pin['url']] in calls
+rc, state, calls, _ = run_setup(set(), gguf, feature='speech', pin=speech_pin)
+assert rc == 0 and ['/usr/bin/pacman', '-S', '--needed', '--noconfirm', 'nodejs'] in calls, calls
+rc, state, _, has_model = run_setup({'nodejs'}, gguf, feature='speech', pin=speech_pin, sha='0' * 64)
+assert rc == 1 and not has_model and 'speech model download did not match' in state['message'], state
+assert load(SETUP).main(['nonsense']) == 2
 
 # ---- switch, with a temp HOME and systemctl stubbed -----------------------------
 with tempfile.TemporaryDirectory() as tmp:
@@ -148,7 +160,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                                      '--user stop spawn-voice.service']
     assert sw('nonsense').returncode == 2
 
-print('PASS: voice host-safe: wake-word presets (whole-word match, no decoy can wake, unknown id -> default), units/polkit/session wiring, setup (packages only when missing, no partial '
+print('PASS: voice host-safe: wake-word presets (whole-word match, no decoy can wake, unknown id -> default), units/polkit/session wiring, setup for voice and speech (packages only when missing, no partial '
       'upgrade, pinned checksum, safe unzip, failure messages), switch on/off/wake/state (ids validated)')
 
 # ---- audio scenarios, in a container -------------------------------------------
@@ -190,6 +202,10 @@ with tempfile.TemporaryDirectory() as tmp:
     # (scenario, wake-word id)
     scenarios = [('speech', 'hey-savi'), ('pause', 'hey-savi'), ('quiet', 'hey-savi'), ('negative', 'hey-savi'),
                  ('spawn', 'hey-spawn'), ('speech', 'hey-spawn')]
+    # While spawn-speak talks (its marker is fresh) a wake word is the console's own voice.
+    speaking = "mkdir -p /tmp/rt/spawn-point && touch /tmp/rt/spawn-point/speaking && "
+    speaking_run = ('echo "== speaking"; XDG_RUNTIME_DIR=/tmp/rt python3 -I /voice/spawn-voice --dry-run --model /model '
+                    '--wake hey-savi --wake-words /voice/wake-words.json --input /audio/speech.raw')
     # Every preset's grammar, against the real model: libvosk warns about (and
     # silently drops) any word missing from its vocabulary.
     vocab = ('import ctypes, json, sys; sys.path.insert(0, "/voice"); '
@@ -204,7 +220,8 @@ with tempfile.TemporaryDirectory() as tmp:
     script = ('pacman -Sy --noconfirm --needed vosk-api python-webrtcvad >/dev/null 2>&1 || exit 90; '
               f"echo '== vocab'; python3 -I -c '{vocab}' {' '.join(ids)} 2>&1 | grep -iE 'missing in vocabulary|Traceback|Error' || true; "
               + '; '.join(f'echo "== {s}@{w}"; python3 -I /voice/spawn-voice --dry-run --model /model --wake {w} '
-                          f'--wake-words /voice/wake-words.json --input /audio/{s}.raw' for s, w in scenarios))
+                          f'--wake-words /voice/wake-words.json --input /audio/{s}.raw' for s, w in scenarios)
+              + '; ' + speaking + speaking_run)
     out = subprocess.run(['sudo', '-n', 'docker', 'run', '--rm', '--network', 'bridge',
                           '-v', f'{DAEMON}:/voice/spawn-voice:ro', '-v', f'{WAKE_WORDS}:/voice/wake-words.json:ro',
                           '-v', f'{model}:/model:ro', '-v', f'{t}:/audio:ro',
@@ -232,7 +249,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert events['spawn@hey-spawn'][0] == {'event': 'listening', 'wake': 'hey spawn'}
     r = released('spawn@hey-spawn'); assert r['spoke'] and r['ms'] > 3000, ('"hey spawn" wakes when chosen', r)
     assert not [e for e in events['speech@hey-spawn'] if e['event'] == 'wake'], ('"hey savi" does not wake when "hey spawn" is chosen', events['speech@hey-spawn'])
+    assert events['speaking'] and not [e for e in events['speaking'] if e['event'] in ('wake', 'holding')], ('no wake while the console speaks', events['speaking'])
 
 print('PASS: voice audio (real libvosk via ctypes + webrtcvad, pinned model): every wake-word preset in the '
       'model vocabulary; "hey savi" holds through a sentence and a pause, times out without speech; '
-      '"have a nice day" / "hey siri" do not wake; choosing "hey spawn" wakes on it and not on "hey savi"')
+      '"have a nice day" / "hey siri" do not wake; choosing "hey spawn" wakes on it and not on "hey savi"; '
+      'no wake while the console itself speaks')

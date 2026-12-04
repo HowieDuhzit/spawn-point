@@ -1,0 +1,11 @@
+[Unit]
+Description=Spawn Point speech setup (node and the speech model)
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/spawn-kiosk/spawn-voice-setup speech
+TimeoutStartSec=1800
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0022
