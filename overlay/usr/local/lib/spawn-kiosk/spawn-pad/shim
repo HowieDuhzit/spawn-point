@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Put Spawn Point's native controller hook in front of a Spawn release.
+
+    shim TREE          install, or refresh, the hook in TREE (an /opt/spawn)
+    shim --remove TREE put TREE back exactly as Spawn shipped it
+
+Electron 45 looks for the app in resources/app.asar first and in
+resources/app only when there is no app.asar (checked on Spawn 0.7.122 with
+strace and a scratch copy, 2026-12-03). So the hook is:
+  resources/spawn.asar      Spawn's own app.asar, renamed, contents unchanged
+  resources/app/package.json  a copy of Spawn's (Electron takes the app's name,
+                            version and settings folder from it), main boot.js
+  resources/app/boot.js     loads spawn-pad/main.js, which registers the page
+                            script for native controller mode, then points the
+                            app path at spawn.asar and starts Spawn as usual
+Without the hook Spawn runs as shipped and native mode does nothing.
+
+The rename is only safe while Electron will load resources/app, so it is
+made only when the release's binary is an Electron major tested here and has
+its OnlyLoadAppFromAsar fuse off. Otherwise, or if anything fails, the tree
+goes back to stock: an app.asar and no resources/app.
+
+Run as root, idempotent: by prepare.py for the ISO, by spawn-update for each
+new Spawn release (before it goes live), and by the OTA post-install hook on
+consoles updated over the air. Readers of Spawn's version look at app.asar,
+then spawn.asar (spawn_asar below).
+"""
+import json
+import mmap
+import os
+import re
+import shutil
+import struct
+import sys
+
+HOOK = '/usr/local/lib/spawn-kiosk/spawn-pad/main.js'
+TESTED_ELECTRON = {45}
+FUSE_SENTINEL = b'dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX'
+ONLY_LOAD_APP_FROM_ASAR = 5
+BOOT = f'''// Written by Spawn Point (spawn-pad/shim). Spawn itself is ../spawn.asar, unchanged.
+'use strict';
+const path = require('path');
+const {{ app }} = require('electron');
+try {{
+  require({json.dumps(HOOK)});
+}} catch (error) {{
+  console.error('[spawn-point] native controller mode unavailable:', error && error.message);
+}}
+const asar = path.join(process.resourcesPath, 'spawn.asar');
+app.setAppPath(asar);
+require(path.join(asar, require(path.join(asar, 'package.json')).main));
+'''
+
+
+def spawn_asar(tree):
+    """Spawn's app archive in TREE, whether or not the hook is in."""
+    for name in ('app.asar', 'spawn.asar'):
+        path = os.path.join(tree, 'resources', name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            return path
+    raise FileNotFoundError(f'no Spawn app archive in {tree}/resources')
+
+
+def asar_package(asar):
+    """package.json from an app archive, by parsing its header (as spawn-update does)."""
+    with open(asar, 'rb') as stream:
+        head = stream.read(16)
+        if len(head) != 16:
+            raise ValueError('short asar header')
+        _, header_size, _, json_len = struct.unpack('<4I', head)
+        if json_len > 64 << 20:
+            raise ValueError('implausible asar header')
+        entry = json.loads(stream.read(json_len))['files']['package.json']
+        if entry.get('unpacked'):
+            raise ValueError('package.json is unpacked')
+        stream.seek(8 + header_size + int(entry['offset']))
+        return json.loads(stream.read(int(entry['size'])))
+
+
+def electron(tree):
+    """(Electron major, OnlyLoadAppFromAsar fuse on) from the release's binary;
+    None for whatever can't be read."""
+    for name in ('spawn-desktop-bin', 'spawn-desktop'):
+        path = os.path.join(tree, name)
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) > 1 << 20:
+            break
+    else:
+        return None, None
+    with open(path, 'rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        majors = {int(m) for m in re.findall(rb'Electron/(\d+)\.\d+\.\d+\x00', data)}
+        at = data.find(FUSE_SENTINEL)
+        fuse = None
+        if at >= 0 and data.find(FUSE_SENTINEL, at + 1) < 0:
+            version, length = data[at + 32], data[at + 33]
+            if version == 1 and length > ONLY_LOAD_APP_FROM_ASAR:
+                fuse = data[at + 34 + ONLY_LOAD_APP_FROM_ASAR] != ord('0')
+    return (majors.pop() if len(majors) == 1 else None), fuse
+
+
+def remove(tree):
+    """Back to stock. True if anything changed."""
+    resources = os.path.join(tree, 'resources')
+    app, stock, renamed = (os.path.join(resources, n) for n in ('app', 'app.asar', 'spawn.asar'))
+    changed = False
+    if os.path.isfile(renamed) and not os.path.lexists(stock):
+        os.rename(renamed, stock)
+        changed = True
+    if os.path.isdir(app) and not os.path.islink(app) and os.path.isfile(os.path.join(app, 'boot.js')) \
+            and 'spawn-pad/shim' in open(os.path.join(app, 'boot.js')).read():
+        shutil.rmtree(app)
+        changed = True
+    return changed
+
+
+def install(tree):
+    """'installed', 'current', or 'unsupported: why' (the tree is then stock)."""
+    resources = os.path.join(tree, 'resources')
+    app, stock, renamed = (os.path.join(resources, n) for n in ('app', 'app.asar', 'spawn.asar'))
+    if os.path.islink(app) or (os.path.lexists(app) and not os.path.isfile(os.path.join(app, 'boot.js'))):
+        raise ValueError(f'{app} is not the hook; left alone')
+    if os.path.lexists(stock) and os.path.lexists(renamed):
+        raise ValueError('both app.asar and spawn.asar exist; left alone')
+    major, only_asar = electron(tree)
+    why = (f'Electron {major} is not a tested version' if major not in TESTED_ELECTRON
+           else 'the OnlyLoadAppFromAsar fuse could not be read' if only_asar is None
+           else 'the OnlyLoadAppFromAsar fuse is on' if only_asar else None)
+    if why:
+        remove(tree)
+        return 'unsupported: ' + why
+    package = asar_package(spawn_asar(tree))
+    if not isinstance(package.get('main'), str):
+        raise ValueError('the app archive package.json has no main')
+    files = {'package.json': json.dumps({**package, 'main': 'boot.js'}, indent=2) + '\n', 'boot.js': BOOT}
+    if os.path.isfile(renamed) and os.path.isdir(app) and sorted(os.listdir(app)) == sorted(files) and all(
+            open(os.path.join(app, name)).read() == text for name, text in files.items()):
+        return 'current'
+    new = app + '.new'
+    shutil.rmtree(new, ignore_errors=True)
+    os.mkdir(new, 0o755)
+    for name, text in files.items():
+        with open(os.path.join(new, name), 'w') as out:
+            out.write(text)
+        os.chmod(os.path.join(new, name), 0o644)
+    os.chmod(new, 0o755)
+    try:
+        # The hook goes in before the archive moves: at no point is there
+        # neither an app.asar nor a resources/app.
+        shutil.rmtree(app, ignore_errors=True)
+        os.rename(new, app)
+        if os.path.lexists(stock):
+            os.rename(stock, renamed)
+    except OSError:
+        remove(tree)
+        raise
+    return 'installed'
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == '--remove':
+        try:
+            print('spawn-pad shim: ' + ('removed' if remove(argv[1]) else 'already stock'))
+            return 0
+        except OSError as error:
+            print(f'spawn-pad shim: {error}', file=sys.stderr)
+            return 1
+    if len(argv) != 1:
+        print('usage: shim [--remove] TREE', file=sys.stderr)
+        return 2
+    try:
+        print('spawn-pad shim: ' + install(argv[0]))
+    except (OSError, ValueError, KeyError) as error:
+        print(f'spawn-pad shim: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

@@ -123,3 +123,7 @@ A Select tap is a press and release of Select with no other button in between, s
 ## Guide in game mode (2026-12-02)
 
 In game mode (normal controller, after L3 + R3 or a pinned profile), a Guide **tap** opens the quick panel and a **hold** opens the full menu. Pointer mode keeps tap for the menu and hold for the panel. With either open, a tap closes it; holding with the panel open swaps it for the menu. When updates are waiting, the quick panel shows them and opens Settings → Updates, so "press guide" in the update notices works in both modes.
+
+## Native mode (2026-12-03)
+
+L3 + R3 now cycles mouse → native → game. Native mode leaves the pad ungrabbed like game mode, but Spawn's pages read it through a page script that moves focus between Spawn's buttons and links. Guide works as in mouse mode, and while another window such as the sign-in pane is active the pad is a mouse again. A matched or pinned key-map profile still wins. The broker publishes the mode in `$XDG_RUNTIME_DIR/spawn-point/padmode`. Details and the research behind it are in [M-native-controller.md](M-native-controller.md).

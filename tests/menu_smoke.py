@@ -330,16 +330,20 @@ try:
     wait(lambda: '0.9.2' in call('rowDump') and 'install updates' in call('rowDump'), 'update.json read')
     assert 'spawn point  1.0.0  →  1.1.0' in call('rowDump'), call('rowDump')
     assert call('toast') == 'updates ready · press guide to install', call('toast')
-    # The Guide menu's first screen offers the install and the pointer/game toggle.
+    # The Guide menu's first screen offers the install and the pointer/native/game choice.
     call('close'); call('open')
     wait(lambda: 'install updates' in call('rowDump'), 'install row on the main menu')
     main = call('rowDump')
-    assert 'spawn · spawn point · system' in main and 'controller as pointer' in main and 'L3 + R3' in main, main
-    assert main.index('settings') < main.index('controller as pointer'), 'settings keeps its place'
+    assert 'spawn · spawn point · system' in main and '"L3 + R3 pointer","pad-mode"' in main, main
+    assert main.index('settings') < main.index('pad-mode'), 'settings keeps its place'
     shot('main-updates-ready')
-    goto('mouse-mode'); call('input', 'accept')
-    wait(lambda: 'mouse 0' in received, 'controller toggle from the main menu')
-    broker_say('state mouse=1 speed=1.50 rumble=1 automode=1')
+    goto('pad-mode'); call('input', 'accept')
+    wait(lambda: 'mode native' in received, 'pointer -> native from the main menu')
+    broker_say('state mouse=0 speed=1.50 rumble=1 automode=1 native=1')
+    wait(lambda: '"L3 + R3 native","pad-mode"' in call('rowDump'), 'native mode shown')
+    call('input', 'right')
+    wait(lambda: 'mode game' in received, 'native -> game')
+    broker_say('state mouse=1 speed=1.50 rumble=1 automode=1 native=0')
     call('close')
     # The quick panel (a Guide tap in game mode) shows them too and opens Updates.
     broker_say('quick toggle'); wait(lambda: is_true(call('isQuickOpen')), 'quick panel for updates')
@@ -513,7 +517,7 @@ try:
     assert is_true(call('openPage', 'wifi')) and is_true(call('input', 'back'))
     wait(lambda: 'game mode' in call('rowDump'), 'game mode from the gamemode line')
     broker_say('gamemode manual\t0')
-    wait(lambda: 'mouse mode' in call('rowDump'), 'mouse mode from the gamemode line')
+    wait(lambda: 'pointer mode' in call('rowDump'), 'pointer mode from the gamemode line')
 
     # Quick panel: toggled and driven only by broker lines; reports visibility back.
     call('close')
@@ -523,9 +527,9 @@ try:
     broker_say('quick right')
     wait(lambda: json.loads(call('volumes')) == [0.55], 'volume through its seam')
     assert 'Fixture Pad  80%' in call('quickDump')
-    goto('mouse-mode', quick=True)
+    goto('pad-mode', quick=True)
     broker_say('quick accept')
-    wait(lambda: 'mouse 0' in received, 'mode toggle from the quick panel')
+    wait(lambda: received.count('mode native') == 2, 'mode choice from the quick panel')
     time.sleep(.3); call('quickShot'); time.sleep(.4)
     goto('q-menu', quick=True)
     broker_say('quick accept')
@@ -656,7 +660,7 @@ try:
     assert is_true(call('open')) and call('close') in ('false', '0')
     broker.close(); ime.close(); speaker.close()
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
-          'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/game toggle + L3+R3 tip, diagnostics/status files, '
+          'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/native/game choice + L3+R3 tip, diagnostics/status files, '
           'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
           'low-battery toast, controller Select cancels sign-in, voice prompts toggle/setup/listening notice, speech (menu reading, spoken notices, voice, quiet listening toast, setup), keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:

@@ -125,7 +125,9 @@ def endpoint():
     return port,'ws://127.0.0.1:'+str(port)+path
 
 def app_version():
-    with open('/opt/spawn/resources/app.asar','rb') as f:
+    # spawn.asar: renamed by native controller mode's hook (spawn-pad/shim).
+    archive=next((p for p in ('/opt/spawn/resources/app.asar','/opt/spawn/resources/spawn.asar') if os.path.isfile(p)),'/opt/spawn/resources/app.asar')
+    with open(archive,'rb') as f:
         head=f.read(16);_,size,_,length=struct.unpack('<4I',head)
         if length>64_000_000:raise ValueError('Invalid application archive')
         item=json.loads(f.read(length))['files']['package.json']

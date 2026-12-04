@@ -115,4 +115,13 @@ assert hashlib.sha256((staged / 'opt/spawn-speak/tiny-voca.gguf').read_bytes()).
 assert {'usr/local/lib/spawn-kiosk/spawn-speak.mjs', 'usr/local/lib/spawn-kiosk/tiny-voca/tiny-voca.js',
         'usr/local/lib/spawn-kiosk/tiny-voca/dizione/engine.js', 'etc/systemd/user/spawn-speak.service'} <= set(ota_release['files'])
 assert 'spawn-update-check.timer' in (payload_root / 'usr/local/share/spawn-kiosk/target.d/30-lifecycle.sh').read_text()
-print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts and speech payload')
+# Native controller mode: Spawn's archive renamed behind the hook, which the
+# OTA release carries too (its post-install hook puts it on updated consoles).
+resources = staged / 'opt/spawn/resources'
+assert (resources / 'spawn.asar').is_file() and not (resources / 'app.asar').exists(), 'the hook is in the ISO payload'
+assert '/usr/local/lib/spawn-kiosk/spawn-pad/main.js' in (resources / 'app/boot.js').read_text()
+assert _json.loads((resources / 'app/package.json').read_text())['main'] == 'boot.js'
+assert {'usr/local/lib/spawn-kiosk/spawn-pad/shim', 'usr/local/lib/spawn-kiosk/spawn-pad/main.js',
+        'usr/local/lib/spawn-kiosk/spawn-pad/preload.js'} <= set(ota_release['files'])
+assert ota_release['files']['usr/local/lib/spawn-kiosk/spawn-pad/shim']['mode'] == 0o755
+print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts and speech payload, native controller hook')

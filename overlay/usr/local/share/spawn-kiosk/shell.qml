@@ -32,8 +32,13 @@ ShellRoot {
     property string oskLayer: "lower"
     property string addresses: ""
     // Controller state, reported by the gamepad broker over the socket below.
-    // mouseMode: "1" mouse, "0" game, "-" no virtual mouse (no /dev/uinput).
+    // mouseMode: "1" mouse, "0" native or game, "-" no virtual mouse (no /dev/uinput).
     property string mouseMode: "-"
+    // Leaving mouse mode means native mode (Spawn's pages read the controller)
+    // rather than plain game mode.
+    property bool nativePref: false
+    readonly property string padMode: mouseMode === "1" ? "mouse" : nativePref ? "native" : "game"
+    readonly property var padModes: ({ mouse: "pointer", native: "native", game: "game" })
     property bool modeTipShown: false
     property real pointerSpeed: 1.0
     property bool keyboardOpen: false
@@ -681,8 +686,7 @@ ShellRoot {
             if (updateNeedsRestart) r.push({ key: "update-restart", label: "restart to finish updating", kind: "danger" });
             else if (updateAvailable) r.push({ key: "update-apply", label: "install updates", kind: "nav", detail: updateHeadline() });
             r.push({ key: "settings", label: "settings", kind: "nav" });
-            if (broker.connected && mouseMode !== "-")
-                r.push({ key: "mouse-mode", label: "controller as pointer", kind: "toggle", value: mouseMode === "1", detail: "L3 + R3" });
+            if (broker.connected) r.push(padModeRow("L3 + R3"));
             r.push({ key: "reboot", label: "restart system", kind: "danger" });
             r.push({ key: "poweroff", label: "shut down system", kind: "danger" });
         } else if (page === "settings") {
@@ -694,7 +698,7 @@ ShellRoot {
                      detail: sink && sink.audio ? (sink.audio.muted ? "muted" : percent(sink.audio.volume)) + " · " + nodeName(sink) : "no output" });
             const low = batteryList.filter(b => b.percent >= 0).sort((a, b) => a.percent - b.percent)[0];
             r.push({ key: "controller", label: "controller", kind: "nav",
-                     detail: (mouseMode === "1" ? "mouse mode" : mouseMode === "0" ? "game mode" : "menu only") + (low ? " · " + low.percent + "%" : "") });
+                     detail: (broker.connected ? padModes[padMode] + " mode" : "menu only") + (low ? " · " + low.percent + "%" : "") });
             const mon = displays[0];
             r.push({ key: "display", label: "display", kind: "nav",
                      detail: mon && mon.current ? mon.current.res.replace("x", "×") + " · " + mon.current.rate + " Hz" : "resolution and refresh rate" });
@@ -769,10 +773,9 @@ ShellRoot {
         } else if (page === "controller") {
             if (!broker.connected) r.push({ kind: "info", label: "the controller service isn't running. the controller still drives this menu." });
             else {
-                if (mouseMode === "-") r.push({ kind: "info", label: "the controller can't act as a mouse on this system (no virtual input device). it still drives this menu." });
+                r.push(padModeRow(modeChosenAutomatically ? "auto · L3 + R3" : "L3 + R3 switches"));
+                if (mouseMode === "-") r.push({ kind: "info", label: "the controller can't act as a mouse on this system (no virtual input device). it still drives this menu, spawn and games." });
                 else {
-                    r.push({ key: "mouse-mode", label: "use controller as mouse", kind: "toggle", value: mouseMode === "1",
-                             detail: modeChosenAutomatically ? "auto · L3 + R3" : "L3 + R3 switches" });
                     r.push({ key: "automode", label: "switch automatically", kind: "toggle", value: autoMode, detail: "for gamepad games" });
                     r.push({ key: "speed", label: "pointer speed", kind: "slider", value: (pointerSpeed - 0.25) / 2.75,
                              display: pointerSpeed.toFixed(2) + "×" });
@@ -786,10 +789,12 @@ ShellRoot {
                 r.push({ kind: "section", label: "battery" });
                 for (const b of batteryList) r.push({ kind: "info", label: b.name + "  " + batteryText(b) });
             }
-            r.push({ kind: "section", label: "mouse mode" });
+            r.push({ kind: "section", label: "pointer mode" });
             r.push({ kind: "info", label: "left stick points · right stick scrolls · RT faster · LT finer\nA click (hold to drag) · X right click · B escape · Y keyboard\nd-pad arrow keys · start enter · LB / RB shift-tab / tab · select cancels a sign-in" });
             r.push({ kind: "section", label: "keyboard" });
             r.push({ kind: "info", label: "d-pad / stick move · A type · B delete · X space · Y close · start enter · LB shift · RB symbols" });
+            r.push({ kind: "section", label: "native mode" });
+            r.push({ kind: "info", label: "spawn reads the controller itself. d-pad / left stick move between buttons · A press · B back or close · Y search · LB / RB a screen up / down · right stick scrolls. in a game, the game has the controller and select opens spawn's own menu. guide opens this menu; hold it for quick settings." });
             r.push({ kind: "section", label: "game mode" });
             r.push({ kind: "info", label: "the controller goes straight to the game. with switch automatically on, game mode starts when a game reads the controller and ends when it stops. tap guide for quick settings; hold guide, or select + start, for this menu." });
         } else if (page === "controller-games") {
@@ -905,7 +910,6 @@ ShellRoot {
         case "settings": case "wifi": case "bluetooth": case "audio": case "account": case "about": case "controller":
         case "display": case "power": case "updates": case "system": case "controller-games":
             push(row.key); return;
-        case "mouse-mode": brokerSend("mouse " + (mouseMode === "1" ? "0" : "1")); return;
         case "automode": autoMode = !autoMode; brokerSend("automode " + (autoMode ? "1" : "0")); return;
         case "rumble": rumble = !rumble; brokerSend("rumble " + (rumble ? "1" : "0")); return;
         case "profile-auto": profileMode = "auto"; brokerSend("profile auto"); return;
@@ -983,11 +987,18 @@ ShellRoot {
             accountAction("forget"); statusText = "browser sign-in forgotten. spawn keeps your games."; return;
         }
     }
+    // Pointer, native or game: L3 + R3 cycles them in the same order.
+    function padModeRow(detail: string): var {
+        return { key: "pad-mode", label: "controller", kind: "cycle", detail: detail,
+                 options: mouseMode === "-" ? ["native", "game"] : ["mouse", "native", "game"],
+                 value: padMode, display: padModes[padMode] };
+    }
     function cycle(row, dir: int): void {
         const opts = row.options || [];
         if (!opts.length) return;
         const i = opts.indexOf(row.value);
         const next = opts[i < 0 ? 0 : (i + dir + opts.length) % opts.length];
+        if (row.key === "pad-mode") { brokerSend("mode " + next); return; }
         if (row.key === "voice-wake") setVoiceWake(next);
         else if (row.key === "speak-voice") setSpeakVoice(next);
         else if (row.key.indexOf("power-") === 0) setPowerField(row.field, next);
@@ -1014,9 +1025,7 @@ ShellRoot {
         r.push({ key: "q-wifi", label: "wi-fi", kind: "nav", detail: wifiStatus() });
         if (!batteryList.length) r.push({ kind: "info", label: "controller battery  not reported" });
         for (const b of batteryList) r.push({ kind: "info", label: b.name + "  " + batteryText(b) });
-        if (broker.connected && mouseMode !== "-")
-            r.push({ key: "mouse-mode", label: "controller as mouse", kind: "toggle", value: mouseMode === "1",
-                     detail: mouseMode === "1" ? "mouse mode" : "game mode" + (modeChosenAutomatically ? " · auto" : "") });
+        if (broker.connected) r.push(padModeRow(modeChosenAutomatically ? "auto · L3 + R3" : "L3 + R3"));
         else r.push({ kind: "info", label: "controller  menu only" });
         r.push({ key: "q-menu", label: "open full menu", kind: "nav" });
         return r;
@@ -1063,18 +1072,20 @@ ShellRoot {
         if (verb === "state") {
             const mouse = /mouse=(\S+)/.exec(arg), speed = /speed=(\S+)/.exec(arg);
             const rumbleField = /rumble=([01])/.exec(arg), autoField = /automode=([01])/.exec(arg);
+            const nativeField = /native=([01])/.exec(arg);
             if (mouse) {
                 // Once per session, the first time the broker reports a mode:
                 // say how to switch, since the combo is otherwise invisible.
                 if (mouseMode === "-" && mouse[1] !== "-" && !modeTipShown) {
                     modeTipShown = true;
-                    showToast("tip: click both sticks (L3 + R3) to switch pointer ↔ game controls");
+                    showToast("tip: click both sticks (L3 + R3) to switch pointer, native and game controls");
                 }
                 mouseMode = mouse[1];
             }
             if (speed) pointerSpeed = parseFloat(speed[1]);
             if (rumbleField) rumble = rumbleField[1] === "1";
             if (autoField) autoMode = autoField[1] === "1";
+            if (nativeField) nativePref = nativeField[1] === "1";
         } else if (verb === "toast") showToast(arg);
         else if (verb === "select") {
             // Controller Select tap: cancels an open sign-in from anywhere.

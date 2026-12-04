@@ -198,10 +198,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return ('Spawn', 'Spawn')
 
     gp.HOST = gp.Host(proc=str(proc), sys=str(sysfs), hypr_socket=str(tmp / 'absent.sock'), hyprctl=hyprctl,
-                      profile_dirs=[str(shipped), str(user)], uid=os.getuid(), pid=4242)
+                      profile_dirs=[str(shipped), str(user)], uid=os.getuid(), pid=4242,
+                      runtime=str(tmp / 'run'))
     # Fail closed: every outside path goes through the seam, into the temp dir.
     h = gp.HOST
-    for path in (h.proc, h.sys, h.hypr_path(), *h.profile_dirs()):
+    for path in (h.proc, h.sys, h.hypr_path(), h.runtime(), *h.profile_dirs()):
         assert path.startswith(str(tmp)) or path == str(shipped), f'not faked: {path}'
     assert h.hyprctl is hyprctl and gp.UInput is FakeUInput and gp.Link is refuse
     assert 'HYPRLAND_INSTANCE_SIGNATURE' not in os.environ
@@ -309,11 +310,48 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not broker.menu
     keyboard.log.clear(); mouse.log.clear()
 
-    # L3 + R3 hands the controller to the game: ungrabbed, nothing emitted.
-    press(E.BTN_THUMBL); press(E.BTN_THUMBR); release(E.BTN_THUMBL); release(E.BTN_THUMBR)
-    assert not broker.mouse_mode and link.sent[-1].startswith('toast ') and 'state mouse=0' in link.sent[-2]
-    broker.sync_grabs()
-    assert not pad.dev.grabbed, 'game mode releases the controller'
+    # L3 + R3 cycles mouse, native and game mode. Native: ungrabbed, nothing
+    # emitted, Guide still a menu tap, and the padmode file says so for Spawn.
+    def l3r3(): press(E.BTN_THUMBL); press(E.BTN_THUMBR); release(E.BTN_THUMBL); release(E.BTN_THUMBR)
+    padmode = pathlib.Path(gp.HOST.runtime(), 'padmode')
+    broker.publish_mode()
+    assert padmode.read_text() == 'mouse\n'
+    l3r3()
+    assert broker.native_mode and broker.route() == 'game' and link.sent[-1] == 'toast controller drives spawn · L3+R3 for game controls'
+    assert link.sent[-2] == 'state mouse=0 speed=1.00 rumble=1 automode=1 native=1', link.sent[-2]
+    broker.sync_grabs(); broker.publish_mode()
+    assert not pad.dev.grabbed and padmode.read_text() == 'native\n', 'native mode leaves the pad to Spawn'
+    mouse.log.clear(); keyboard.log.clear()
+    press(E.BTN_SOUTH); release(E.BTN_SOUTH); broker.abs_event(pad, E.ABS_HAT0Y, 1); broker.abs_event(pad, E.ABS_HAT0Y, 0)
+    assert not mouse.log and not keyboard.log, 'native mode emits nothing: the page reads the pad'
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert broker.menu and menu['log'][-1] == ('toggle',), 'Guide tap opens the menu in native mode'
+    broker.publish_mode()
+    assert padmode.read_text() == 'native-paused\n', 'the page stops while the menu holds the pad'
+    press(E.BTN_MODE); release(E.BTN_MODE)
+    assert not broker.menu
+    broker.publish_mode()
+    assert padmode.read_text() == 'native\n'
+    # Another window (the sign-in pane): a mouse again, until Spawn is back.
+    broker.hypr.active = ('chromium', 'Sign in - Google Accounts')
+    assert broker.route() == 'mouse' and broker.wants_grab()
+    press(E.BTN_SOUTH); release(E.BTN_SOUTH)
+    assert keys(mouse) == [(E.BTN_LEFT, 1), (E.BTN_LEFT, 0)], keys(mouse)
+    press(E.BTN_SELECT); release(E.BTN_SELECT)
+    assert link.sent[-1] == 'select', 'Select cancels the sign-in from native mode'
+    broker.hypr.active = ('Spawn', 'Spawn')
+    assert broker.route() == 'game' and not broker.wants_grab()
+    broker.hypr.active = None
+    mouse.log.clear()
+    # Native preference survives a restart; L3 + R3 again: plain game mode.
+    assert gp.Broker(link=Link()).native_mode
+    l3r3()
+    assert not broker.mouse_mode and not broker.native_mode and link.sent[-1].startswith('toast controller goes to the game')
+    broker.sync_grabs(); broker.publish_mode()
+    assert not pad.dev.grabbed and padmode.read_text() == 'game\n', 'game mode releases the controller'
+    broker.on_line('mode native'); assert broker.native_mode, 'the overlay picks a mode by name'
+    broker.on_line('mode bogus'); assert broker.native_mode
+    broker.on_line('mode game'); assert not broker.native_mode and not broker.mouse_mode
     mouse.log.clear(); keyboard.log.clear()
     press(E.BTN_SOUTH); release(E.BTN_SOUTH); broker.abs_event(pad, E.ABS_X, 32767)
     broker.last_tick = 0.0; broker.tick(0.05); broker.abs_event(pad, E.ABS_X, 0)
@@ -322,7 +360,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # The setting survives a restart; the overlay can switch it back and set speed.
     assert not gp.Broker(link=Link()).settings.mouse
     broker.on_line('mouse 1'); broker.on_line('speed 9')
-    assert broker.mouse_mode and broker.settings.speed == 3.0 and link.sent[-1] == 'state mouse=1 speed=3.00 rumble=1 automode=1'
+    assert broker.mouse_mode and broker.settings.speed == 3.0 and link.sent[-1] == 'state mouse=1 speed=3.00 rumble=1 automode=1 native=0'
     broker.sync_grabs()
     assert pad.dev.grabbed
     # A drag in progress is let go as soon as Guide goes down: no stuck button.
@@ -441,7 +479,7 @@ with tempfile.TemporaryDirectory() as tmp:
     rb.key_event(rpad, E.BTN_SOUTH, 1)
     assert len(ffdev.writes) == 3, 'rumble off'
     assert json.loads(pathlib.Path(rb.settings.path).read_text())['rumble'] is False
-    assert 'state mouse=1 speed=1.00 rumble=0 automode=1' in rlink.sent, 'state reports the setting'
+    assert 'state mouse=1 speed=1.00 rumble=0 automode=1 native=0' in rlink.sent, 'state reports the setting'
     assert gp.Settings().rumble is False, 'persisted'
 
     # ================= 2.4: battery =================
@@ -482,7 +520,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert gp.read_battery(gp.HOST, '/dev/input/event99') == (80, False)
     (supply / 'capacity_level').unlink(); (supply / 'capacity').write_text('80\n')
     blink.sent.clear(); bb.on_line('hello')
-    assert blink.sent[:3] == ['state mouse=1 speed=1.00 rumble=1 automode=1', 'gamemode auto\t0', 'profile none\tauto'], blink.sent
+    assert blink.sent[:3] == ['state mouse=1 speed=1.00 rumble=1 automode=1 native=0', 'gamemode auto\t0', 'profile none\tauto'], blink.sent
     assert 'battery Fake Pad\t9\t0' in blink.sent
 
     # ================= 2.2: automatic mouse/game switching =================
@@ -497,7 +535,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def tick_watch(seconds):
         aclock.t += seconds; ab.timers(aclock.t); ab.sync_grabs()
     tick_watch(0)
-    assert ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1'], alink.sent
+    assert ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
     assert apad.dev.grabbed
     # Chromium opens the joydev node while we hold the grab (open is not blocked by EVIOCGRAB).
     (spawn_fd / '31').symlink_to('/dev/input/js0')
@@ -515,7 +553,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tick_watch(1.0)
     assert ab.held, 'one closed scan is not a release (page reloads reopen it)'
     alink.sent.clear(); tick_watch(1.0)
-    assert not ab.held and ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1'], alink.sent
+    assert not ab.held and ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
     # A reload inside the debounce window does not flap.
     (helper_fd / '12').symlink_to('/dev/hidraw3')
     tick_watch(1.0)
@@ -531,8 +569,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ab.mouse_mode and not ab.manual and ab.gamemode_line() == 'gamemode auto\t0'
     # automode 0: persisted, and a game no longer moves the mode.
     ab.on_line('automode 0')
-    assert alink.sent[-2:] == ['state mouse=1 speed=1.00 rumble=1 automode=0', 'gamemode manual\t0'], alink.sent[-2:]
-    assert gp.Broker(link=Link()).state_line() == 'state mouse=1 speed=1.00 rumble=1 automode=0', 'persisted and reported'
+    assert alink.sent[-2:] == ['state mouse=1 speed=1.00 rumble=1 automode=0 native=0', 'gamemode manual\t0'], alink.sent[-2:]
+    assert gp.Broker(link=Link()).state_line() == 'state mouse=1 speed=1.00 rumble=1 automode=0 native=0', 'persisted and reported'
     assert json.loads(pathlib.Path(ab.settings.path).read_text())['automode'] is False
     (spawn_fd / '31').symlink_to('/dev/input/event99')
     tick_watch(1.0)
@@ -691,7 +729,8 @@ with tempfile.TemporaryDirectory() as tmp:
         b.link.server.close(); b.link._peer.close()
 
 print('PASS: controller broker: mouse mode (point, RT boost, deadzone, scroll, click/drag, keys), '
-      'on-screen keyboard routing and typing, menu priority, no stuck buttons, L3+R3 game mode, persisted settings; '
+      'on-screen keyboard routing and typing, menu priority, no stuck buttons, L3+R3 mouse/native/game cycle '
+      '(native: ungrabbed, padmode file, a mouse over the sign-in pane), persisted settings; '
       'Guide tap/hold timing (game mode: tap quick panel, hold menu) and quick-panel routing, rumble (FF_RUMBLE, rate limit, setting), '
       'idle activity (rate-limited), battery parsing and low-battery notice (fake sysfs), auto mouse/game switching with debounce '
       'and manual pin (fake /proc), profiles (load, override, pin, mapping, mouse look) chosen from '

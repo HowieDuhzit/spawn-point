@@ -38,11 +38,26 @@ It takes a few minutes. When it says **Reboot Now**, press **A** and remove the 
 | Move, choose, go back in menus | **D-pad** or **left stick**, **A**, **B** |
 | Use Spawn: point and click | **Left stick** moves the pointer, **A** clicks, **X** right-clicks, **right stick** scrolls |
 | Type | **Y** opens the on-screen keyboard |
-| Hand the controller to a game, or back to the pointer | Click **both sticks** (L3 + R3), or "controller as pointer" in the menu |
+| Switch the controller between pointer, native and game controls | Click **both sticks** (L3 + R3), or "controller" in the menu |
 | Cancel a Google sign-in | **Select** |
 | Quick settings (volume, Wi-Fi, battery, updates) | **Hold Guide**. While a game has the controller, just **tap** Guide. |
 
 The menu also has **Settings** for Wi-Fi, Bluetooth, audio, the controller, the display, sleep, your Spawn account, updates, and resetting the console.
+
+### Native controls
+
+Click both sticks once from the pointer to get **native controls**: Spawn itself reads the controller, the way a game would, and you move around it like a console menu.
+
+| To… | Press |
+|---|---|
+| Move between games, buttons and links | **D-pad** or **left stick** |
+| Open it, press it | **A** |
+| Close a window, or go back | **B** |
+| Search | **Y** |
+| A screen up or down | **LB** / **RB** |
+| Scroll | **Right stick** |
+
+In a game, the game has the controller, and **Select** opens Spawn's own menu (home, people, settings). The console menu is still on **Guide**. Click both sticks again for plain game controls, and once more for the pointer.
 
 ### Talk to Spawn
 

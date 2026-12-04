@@ -35,6 +35,7 @@ import base64
 import ctypes
 import fcntl
 import hashlib
+import importlib.machinery
 import json
 import os
 import pwd
@@ -46,6 +47,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import types
 import urllib.parse
 
 sys.dont_write_bytecode = True
@@ -309,10 +311,15 @@ def asar_package(asar):
 
 
 def installed_spawn_version(tree='/opt/spawn'):
-    try:
-        return asar_package(P(tree + '/resources/app.asar')).get('version')
-    except (OSError, ValueError, KeyError):
-        return None
+    # spawn.asar: app.asar renamed by native controller mode's hook (spawn-pad/shim).
+    for name in ('app.asar', 'spawn.asar'):
+        try:
+            return asar_package(P(tree + '/resources/' + name)).get('version')
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError):
+            return None
+    return None
 
 
 def check_tree(tree, expected_version):
@@ -338,9 +345,27 @@ def check_tree(tree, expected_version):
     # privileged package install) when this file exists. Never ship one.
     if os.path.lexists(os.path.join(tree, 'resources/package-type')):
         raise RuntimeError('release carries resources/package-type (system-package self-updater)')
+    # resources/app is Spawn Point's (spawn-pad/shim); a release that brings
+    # its own would be shadowed by it.
+    if os.path.lexists(os.path.join(tree, 'resources/app')):
+        raise RuntimeError('release carries resources/app; the native controller hook would replace it')
     found = asar_package(os.path.join(tree, 'resources/app.asar')).get('version')
     if found != expected_version:
         raise RuntimeError(f'release reports version {found}, manifest says {expected_version}')
+
+
+def install_pad_shim(tree):
+    """Native controller mode's hook beside the release (spawn-pad/shim). A
+    console without it still runs Spawn, so a failure here is only logged."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'spawn-pad', 'shim')
+    try:
+        loader = importlib.machinery.SourceFileLoader('spawn_pad_shim', path)
+        shim = types.ModuleType(loader.name)
+        loader.exec_module(shim)
+        outcome = shim.install(tree)
+    except (OSError, ValueError, KeyError, ImportError) as error:
+        outcome = f'not installed: {error}'
+    log(f'native controller hook: {outcome}')
 
 
 def fix_ownership(tree):
@@ -461,6 +486,7 @@ def extract_appimage(appimage, version):
     if not os.path.isdir(tree) or os.path.islink(tree):
         raise RuntimeError('AppImage extraction produced no squashfs-root')
     check_tree(tree, version)
+    install_pad_shim(tree)
     fix_ownership(tree)
     new = P('/opt/spawn.new')
     rmtree(new)

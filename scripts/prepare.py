@@ -131,6 +131,10 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from spawn_point_release import build_tree
 build_tree(staging)
 shutil.copytree(payload, staging / 'opt/spawn', symlinks=True)
+# Native controller mode: app.asar becomes spawn.asar behind resources/app, which
+# loads spawn-pad/main.js first (spawn-pad/shim; stock if the Electron is untested).
+subprocess.run([sys.executable, '-I', str(staging / 'usr/local/lib/spawn-kiosk/spawn-pad/shim'),
+                str(staging / 'opt/spawn')], check=True)
 # Some AppImage extractors set the top directory 0700; the kiosk user must traverse it.
 for item in [staging / 'opt/spawn', *(staging / 'opt/spawn').rglob('*')]:
     if not item.is_symlink():

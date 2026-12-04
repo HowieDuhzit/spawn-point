@@ -1,8 +1,9 @@
 """Controller broker for the Spawn Point console. Runs as the kiosk user.
 
-Spawn's interface has no controller support, so by default the controller is
-a mouse and keyboard: virtual uinput devices that Spawn, the sign-in pane and
-everything else see as ordinary input. Modes, highest priority first:
+Spawn's interface has little controller support of its own, so by default
+the controller is a mouse and keyboard: virtual uinput devices that Spawn, the
+sign-in pane and everything else see as ordinary input. Modes, highest
+priority first:
 
 - quick panel open (hold Guide 0.5 s in mouse mode; tap Guide in game mode):
   navigation goes to the quick panel.
@@ -17,29 +18,40 @@ everything else see as ordinary input. Modes, highest priority first:
   it works with the on-screen keyboard up too.
 - game mode with a key-map profile: the controller is grabbed and mapped to
   keys, mouse buttons and mouse look, for keyboard-only games.
+- native mode: the controller is left alone, and Spawn's pages read it
+  through the Gamepad API: spawn-pad/preload.js moves focus between buttons
+  and links, and games and Spawn's own in-world rail read it as in game
+  mode. Guide works as in mouse mode. While another window is active (the
+  sign-in pane), the controller is a mouse again. The mode is published in
+  $XDG_RUNTIME_DIR/spawn-point/padmode (mouse, native, native-paused or
+  game), which spawn-pad/main.js passes on to the pages.
 - game mode: the controller is left alone so games read it directly.
 
-Automatic switching (on by default): when a Spawn process opens the pad's
+Automatic switching (off by default): when a Spawn process opens the pad's
 device node (Chromium does so once a page calls navigator.getGamepads()), or
-the Spawn window title matches a profile, the broker switches to game mode,
-and back to mouse mode when that ends. L3 + R3 switches mouse and game mode
-by hand and pins the choice until the next change. In every mode but plain
-game mode the controller is grabbed (EVIOCGRAB), so nothing else sees its raw
+the Spawn window title matches a profile, the broker leaves mouse mode (for
+native or game mode, whichever was last chosen), and returns to it when that
+ends. L3 + R3 cycles mouse, native and game mode by hand and pins the choice
+until the next change. In every mode but native and plain game mode the
+controller is grabbed (EVIOCGRAB), so nothing else sees its raw
 buttons. A grab withholds events only: other processes can still open the
 node, which is what makes detection work in mouse mode. The broker never
 reads keyboards or mice; it only creates its own two virtual devices.
 
 The overlay talks to the broker over a user-only Unix socket, one line per
 message:
-  overlay -> broker: "key NAME", "osk 1|0", "mouse 1|0", "speed F", "hello",
+  overlay -> broker: "key NAME", "osk 1|0", "mouse 1|0", "mode mouse|native|game",
+                     "speed F", "hello",
                      "quick 1|0", "profile ID|auto|none", "profiles?",
                      "rumble 1|0", "automode 1|0"
-  broker -> overlay: "state mouse=1|0|- speed=F rumble=0|1 automode=0|1", "osk ACTION", "toast TEXT",
+  broker -> overlay: "state mouse=1|0|- speed=F rumble=0|1 automode=0|1 native=0|1"
+                     (native: leaving mouse mode means native mode, not game mode),
+                     "osk ACTION", "toast TEXT",
                      "select" (a Select tap in mouse or keyboard mode),
                      "quick toggle|close|up|down|left|right|accept|back",
                      "battery NAME\tPERCENT|-1\tCHARGING", "lowbattery NAME\tPERCENT",
                      "profile NAME|none\tauto|pinned", "profiles JSON",
-                     "gamemode auto|manual\t0|1" (1 = game mode),
+                     "gamemode auto|manual\t0|1" (1 = not mouse mode: game or native),
                      "activity" (any pad input, in any mode, at most once per
                      20 s: the idle monitor's only sign of a controller-only
                      game, since an ungrabbed pad gives Hyprland no input)
@@ -192,11 +204,12 @@ def hyprctl_active():
 
 class Host:
     """Everything the broker reads outside its own devices, in one seam: /proc,
-    /sys, the Hyprland event socket and query, the profile directories, and
-    who we are. tests/gamepad_smoke.py replaces the module-level HOST."""
+    /sys, the Hyprland event socket and query, the profile directories, the
+    runtime directory (the padmode file it writes), and who we are. tests/gamepad_smoke.py replaces the module-level HOST."""
     def __init__(self, proc='/proc', sys='/sys', hypr_socket=None, hyprctl=hyprctl_active,
-                 profile_dirs=None, uid=None, pid=None):
+                 profile_dirs=None, uid=None, pid=None, runtime=None):
         self.proc, self.sys = proc, sys
+        self._runtime = runtime
         self.hypr_socket = hypr_socket
         self.hyprctl = hyprctl
         self._profile_dirs = profile_dirs
@@ -208,6 +221,13 @@ class Host:
             return list(self._profile_dirs)
         base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
         return [SYSTEM_PROFILES, os.path.join(base, 'spawn-point', 'profiles')]
+
+    def runtime(self):
+        """$XDG_RUNTIME_DIR/spawn-point: the padmode file."""
+        if self._runtime is not None:
+            return self._runtime
+        base = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+        return os.path.join(base, 'spawn-point')
 
     def hypr_path(self):
         if self.hypr_socket:
@@ -599,6 +619,7 @@ class Settings:
         self.path = os.path.join(base, 'spawn-point', 'controller.json')
         self.mouse, self.speed = True, 1.0
         self.automode, self.rumble, self.profile = AUTOMODE_DEFAULT, True, 'auto'
+        self.native = False  # leaving mouse mode goes to native mode, not game mode
         try:
             with open(self.path) as f:
                 data = json.load(f)
@@ -606,6 +627,7 @@ class Settings:
             self.speed = min(3.0, max(0.25, float(data.get('speed', 1.0))))
             self.automode = bool(data.get('automode', AUTOMODE_DEFAULT))
             self.rumble = bool(data.get('rumble', True))
+            self.native = bool(data.get('native', False))
             profile = data.get('profile', 'auto')
             self.profile = profile if isinstance(profile, str) and profile else 'auto'
         except (OSError, ValueError, TypeError, AttributeError):
@@ -616,7 +638,7 @@ class Settings:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             with open(self.path + '.tmp', 'w') as f:
                 json.dump({'mouse': self.mouse, 'speed': self.speed, 'automode': self.automode,
-                           'rumble': self.rumble, 'profile': self.profile}, f)
+                           'rumble': self.rumble, 'profile': self.profile, 'native': self.native}, f)
             os.replace(self.path + '.tmp', self.path)
         except OSError:
             pass
@@ -782,6 +804,7 @@ class Broker:
         self.profiles = load_profiles(self.host.profile_dirs())
         self.active = None
         self.profile_sent = None
+        self.padmode = None      # what the padmode file says
         self.refresh_profile(announce=False)
 
     # -- modes ---------------------------------------------------------------
@@ -791,7 +814,15 @@ class Broker:
 
     @property
     def profile_mode(self):
+        """A key-map profile wins over native mode too: it says this game wants keys."""
         return not self.mouse_mode and self.virtual.ready and self.active is not None
+
+    @property
+    def native_mode(self):
+        return not self.mouse_mode and self.settings.native and not self.profile_mode
+
+    def mode_name(self):
+        return 'mouse' if self.mouse_mode else 'native' if self.settings.native else 'game'
 
     def route(self):
         if self.quick:
@@ -804,15 +835,38 @@ class Broker:
             return 'mouse'
         if self.profile_mode:
             return 'profile'
+        if self.native_mode and self.virtual.ready and self.hypr.active and self.hypr.title is None:
+            return 'mouse'  # the sign-in pane: Spawn's page script can't drive it
         return 'game'
 
     def wants_grab(self):
-        return self.quick or self.menu or self.osk or self.mouse_mode or self.profile_mode
+        return self.route() != 'game'
+
+    def publish_mode(self):
+        """Tell Spawn's pages (spawn-pad/main.js) whether native mode is on:
+        native-paused while the menu, keyboard, quick panel or sign-in pointer
+        holds the pad (Chromium's view of a grabbed pad is frozen)."""
+        if self.native_mode:
+            mode = 'native' if self.route() == 'game' else 'native-paused'
+        else:
+            mode = self.mode_name()
+        if mode == self.padmode:
+            return
+        directory = self.host.runtime()
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            with open(os.path.join(directory, '.padmode'), 'w') as f:
+                f.write(mode + '\n')
+            os.replace(os.path.join(directory, '.padmode'), os.path.join(directory, 'padmode'))
+            self.padmode = mode
+        except OSError:
+            pass
 
     def state_line(self):
         mouse = '-' if not self.virtual.ready else ('1' if self.mouse else '0')
         return (f'state mouse={mouse} speed={self.settings.speed:.2f} '
-                f'rumble={int(self.settings.rumble)} automode={int(self.settings.automode)}')
+                f'rumble={int(self.settings.rumble)} automode={int(self.settings.automode)} '
+                f'native={int(self.settings.native)}')
 
     def gamemode_line(self):
         how = 'auto' if self.settings.automode and not self.manual else 'manual'
@@ -835,16 +889,29 @@ class Broker:
                 self.link.send(self.battery_line(pad))
 
     def toast_mode(self):
-        self.link.send('toast ' + ('controller is a mouse · L3+R3 for games' if self.mouse_mode
-                                   else 'controller goes to the game · L3+R3 for mouse'))
+        self.link.send('toast ' + {
+            'mouse': 'controller is a mouse · L3+R3 for native controls',
+            'native': 'controller drives spawn · L3+R3 for game controls',
+            'game': 'controller goes to the game · L3+R3 for mouse'}[self.mode_name()])
 
     def set_mouse(self, on, announce=True):
+        self.set_mode('mouse' if on else 'native' if self.settings.native else 'game', announce)
+
+    def cycle_mode(self):
+        """L3 + R3: mouse, native, game, and round again (no mouse without uinput)."""
+        following = {'mouse': 'native', 'native': 'game', 'game': 'mouse'}[self.mode_name()]
+        self.set_mode('native' if following == 'mouse' and not self.virtual.ready else following)
+
+    def set_mode(self, mode, announce=True):
         """A hand-made choice (L3+R3, or the overlay): persisted, and pinned
         until the next change in whether a game wants the controller."""
-        self.settings.mouse = bool(on)
+        on = mode == 'mouse'
+        self.settings.mouse = on
+        if not on:
+            self.settings.native = mode == 'native'
         self.settings.save()
         self.manual = self.settings.automode
-        self.mouse = bool(on)
+        self.mouse = on
         self.release_held()
         self.link.send(self.gamemode_line())
         self.link.send(self.state_line())
@@ -914,6 +981,8 @@ class Broker:
             self.active = self.profiles.get(self.active.id)
 
     def on_window(self):
+        if self.native_mode:
+            self.release_held()  # native mode is a mouse over the sign-in pane only
         self.refresh_profile()
         self.update_auto()
 
@@ -930,6 +999,8 @@ class Broker:
             self.release_held()
         elif verb == 'mouse':
             self.set_mouse(arg == '1')
+        elif verb == 'mode' and arg in ('mouse', 'native', 'game'):
+            self.set_mode(arg)
         elif verb == 'speed':
             try:
                 self.settings.speed = min(3.0, max(0.25, float(arg)))
@@ -1076,19 +1147,20 @@ class Broker:
         self.link.send('quick toggle')
 
     def guide_tap(self):
-        """Pointer mode: the full menu. Game mode: the quick panel, the thing a
-        player reaches for mid-game; holding Guide then opens the full menu."""
+        """Pointer and native mode: the full menu. Game mode: the quick panel,
+        the thing a player reaches for mid-game; holding Guide then opens the
+        full menu."""
         if self.quick:
             self.link.send('quick close')
-        elif self.menu or self.mouse_mode:
+        elif self.menu or self.mouse_mode or self.native_mode:
             self.toggle_menu()
         else:
             self.quick_toggle()
 
     def guide_hold(self):
-        """The other one of the two: pointer mode, the quick panel; game mode,
-        the full menu."""
-        if self.mouse_mode or self.menu:
+        """The other one of the two: pointer and native mode, the quick panel;
+        game mode, the full menu."""
+        if self.mouse_mode or self.native_mode or self.menu:
             self.quick_toggle()
         else:
             if self.quick:
@@ -1147,7 +1219,7 @@ class Broker:
                 and not self.menu and not self.quick):
             if self.osk:
                 self.link.send('osk close')
-            self.set_mouse(not self.mouse)
+            self.cycle_mode()
             return
         mode = self.route()
         if mode in ('quick', 'menu'):
@@ -1333,6 +1405,7 @@ class Broker:
             self.scan()
         self.timers(now)
         self.sync_grabs()
+        self.publish_mode()
         sources = [p.dev for p in self.pads.values()] + [self.link.server] + list(self.link.clients)
         if self.hypr.sock is not None:
             sources.append(self.hypr.sock)
