@@ -13,7 +13,8 @@
     "spawn.co",
     "localhost",
     "127.0.0.1",
-    "fbatattkftnlxclfnuew.supabase.co"
+    "fbatattkftnlxclfnuew.supabase.co",
+    "spawn:*"
   ],
   "AutoLaunchProtocolsFromOrigins": [
     {
