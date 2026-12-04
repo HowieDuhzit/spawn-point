@@ -80,6 +80,11 @@ Under **Settings → Audio → speech**, turn on **spoken notices** to hear noti
 
 Spawn Point checks for updates every few hours: Spawn itself, Spawn Point and the system. When some are ready, a notice appears and the menu shows **install updates**. They also install by themselves on Sunday mornings. If the console fails to start after an update, it rolls itself back.
 
+Settings → Updates has three switches under **automatic updates**:
+- **auto download** (on): the background check downloads what it finds. Off, it only looks, and **install updates** downloads first.
+- **auto install** (on): the Sunday-morning run installs. Off, updates install only from the menu.
+- **auto restart** (off): on, the console restarts by itself after an install that needs it (system packages or Spawn Point). It doesn't restart after a failed install. A Spawn-only update never needs one.
+
 ## Troubleshooting
 
 - **No picture or no Spawn window after install:** check the PC has a supported GPU (recent Intel, AMD or NVIDIA).

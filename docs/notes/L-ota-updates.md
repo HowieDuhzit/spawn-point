@@ -22,6 +22,11 @@ A toast says "updates are ready" when the background check finds something. Abou
 - `spawn-update-check.timer` checks 10 minutes after boot and every 6 hours after that. It downloads, verifies and stages what it finds, but installs nothing.
 - `spawn-update-auto.timer` installs on Sunday at 04:00, with up to an hour of random delay.
 
+**Automatic switches** (Settings → Updates, 1.0.13): auto download (default on), auto install (on), auto restart (off). Each menu switch starts `spawn-update-set@<download|install|restart>-<on|off>.service` (polkit allows exactly those six), which runs `spawn-update set` and stores only that choice in `/var/lib/spawn-point/update-prefs.json` (root-owned, 0644 so the menu can read it). A choice made in the menu wins; otherwise `AUTO_DOWNLOAD` / `AUTO_INSTALL` / `AUTO_RESTART` in update.conf apply, then the defaults. Effects:
+- download off: `check` (timer and menu) reports versions without staging; `apply` runs a downloading check first.
+- install off: the weekly run only checks.
+- restart on: `apply` reboots after it installed into the root (packages or Spawn Point) with no errors, so the boot-health check runs. A failed install is left for someone to look at.
+
 **Install order** (`spawn-update apply`):
 1. A staged Spawn is swapped in and restarted.
 2. Then one snapper pre-snapshot is taken, and the boot-health marker is armed with both the package set and the Spawn Point version.
@@ -39,6 +44,9 @@ POINT_FEED_URL="https://…/spawn-point-ota.json"     # another Spawn Point chan
 POINT_UPDATES=no                                    # never update Spawn Point
 SYSTEM_UPDATES=no                                   # never run pacman
 AUTO_APPLY_SPAWN=no                                 # Sunday run stages Spawn but leaves installing to the menu
+AUTO_DOWNLOAD=no                                    # default for the menu's auto download switch
+AUTO_INSTALL=no                                     # default for auto install
+AUTO_RESTART=yes                                    # default for auto restart
 ```
 
 ## Publishing a Spawn Point release

@@ -1,6 +1,7 @@
 # Pulls updates in the background so the menu can show "updates ready": checks
 # Spawn's release feed, the signed Spawn Point channel and the package repos,
-# and stages what it finds. Installing stays a menu action or the weekly run.
+# and stages what it finds (unless automatic download is off). Installing stays
+# a menu action or the weekly run.
 [Unit]
 Description=Spawn Point: check for updates
 

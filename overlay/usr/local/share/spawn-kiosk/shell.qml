@@ -100,7 +100,11 @@ ShellRoot {
     readonly property string statusDir: "/run/spawn-point"
     readonly property int displayConfirmSeconds: 15
     readonly property var allowedUnits: ["spawn-update-check.service", "spawn-update-apply.service", "spawn-voice-setup.service", "spawn-speak-setup.service",
-        "spawn-diagnostics.service", "spawn-factory-reset@keep-wifi.service", "spawn-factory-reset@full.service"]
+        "spawn-diagnostics.service", "spawn-factory-reset@keep-wifi.service", "spawn-factory-reset@full.service",
+        "spawn-update-set@download-on.service", "spawn-update-set@download-off.service", "spawn-update-set@install-on.service",
+        "spawn-update-set@install-off.service", "spawn-update-set@restart-on.service", "spawn-update-set@restart-off.service"]
+    // The automatic download / install / restart choices (root-owned, read only).
+    readonly property string updatePrefsPath: "/var/lib/spawn-point/update-prefs.json"
     // Output volume: the only writer of the sink's volume and mute.
     function setVolume(node, value: real, unmute: bool): void {
         node.audio.volume = value;
@@ -448,9 +452,24 @@ ShellRoot {
         if (Number(system.pending || 0) > 0) parts.push("system");
         return parts.join(" · ");
     }
+    readonly property var updatePrefs: readJson(updatePrefsFile)
+    // The menu's choice, else what the updater last reported (update.conf),
+    // else the defaults: download and install on, restart off.
+    function autoUpdate(name: string): bool {
+        const chosen = updatePrefs || {}, reported = (updateStatus || {}).auto || {};
+        const value = typeof chosen[name] === "boolean" ? chosen[name] : reported[name];
+        return typeof value === "boolean" ? value : name !== "restart";
+    }
+    function autoSummary(): string {
+        return (autoUpdate("download") ? "the console checks every few hours and downloads what it finds. "
+                                       : "the console checks every few hours; updates download when you install them. ")
+            + (autoUpdate("install") ? "it installs them by itself on sunday mornings" : "it installs only when you choose install updates")
+            + (autoUpdate("restart") ? " and restarts by itself when an update needs it. " : ". ")
+            + "if it doesn't start after an update, it rolls back by itself.";
+    }
     readonly property bool updateNeedsRestart: !!updateStatus && !!(updateStatus.system || {}).rebootRequired && !busyState(updateStatus)
     // Over Spawn, without opening anything: the console found or finished updates.
-    onUpdateAvailableChanged: if (updateAvailable) showToast("updates ready · press guide to install")
+    onUpdateAvailableChanged: if (updateAvailable) showToast((autoUpdate("download") ? "updates ready" : "updates available") + " · press guide to install")
 
     // ---- voice prompts ("Hey Savi", spawn-voice) ----------------------------
     // On while ~/.config/spawn-point/voice-on exists (spawn-voice-switch);
@@ -603,7 +622,7 @@ ShellRoot {
         if (!d.path) return "bundles logs and system details, without passwords or tokens.";
         return truthy(d.usb) ? "saved to the usb stick:\n" + d.path : "saved on the console:\n" + d.path + "\nplug in a usb stick and save again to copy it off.";
     }
-    function reloadStatus(): void { updateFile.reload(); diagnosticsFile.reload(); resetFile.reload(); }
+    function reloadStatus(): void { updateFile.reload(); updatePrefsFile.reload(); diagnosticsFile.reload(); resetFile.reload(); }
     function startUnit(unit: string, status: string): bool {
         if (allowedUnits.indexOf(unit) < 0) return false;
         if (unitJob.running) { errorText = "still working on the last request."; return false; }
@@ -629,6 +648,7 @@ ShellRoot {
         onTriggered: root.reloadStatus()
     }
     FileView { id: updateFile; path: root.statusDir + "/update.json"; watchChanges: true; printErrors: false; onFileChanged: reload() }
+    FileView { id: updatePrefsFile; path: root.updatePrefsPath; watchChanges: true; printErrors: false; onFileChanged: reload() }
     // The updater writes update.json by atomic replace, and the file does not
     // exist until its first check; a file watch alone missed the background
     // check on a real console. Re-reading it is cheap, and an unchanged file
@@ -852,9 +872,17 @@ ShellRoot {
         } else if (page === "updates") {
             r.push({ kind: "info", label: updateSummary() });
             r.push({ key: "update-check", label: "check for updates", kind: "nav", detail: stateText(updateStatus) });
-            if (updateAvailable) r.push({ key: "update-apply", label: "install updates", kind: "nav", detail: "spawn restarts by itself" });
+            if (updateAvailable) r.push({ key: "update-apply", label: "install updates", kind: "nav",
+                                          detail: autoUpdate("restart") ? "the console restarts if needed" : "spawn restarts by itself" });
             if (updateNeedsRestart) r.push({ key: "update-restart", label: "restart to finish", kind: "danger" });
-            r.push({ kind: "info", label: "the console checks every few hours and installs on sunday mornings. if it doesn't start after an update, it rolls back by itself." });
+            r.push({ kind: "section", label: "automatic updates" });
+            r.push({ key: "auto-download", label: "auto download", kind: "toggle", value: autoUpdate("download"),
+                     detail: autoUpdate("download") ? "in the background" : "when you install" });
+            r.push({ key: "auto-install", label: "auto install", kind: "toggle", value: autoUpdate("install"),
+                     detail: autoUpdate("install") ? "sunday mornings" : "only from this menu" });
+            r.push({ key: "auto-restart", label: "auto restart", kind: "toggle", value: autoUpdate("restart"),
+                     detail: autoUpdate("restart") ? "after installing" : "waits for you" });
+            r.push({ kind: "info", label: autoSummary() });
         } else if (page === "system") {
             r.push({ key: "updates", label: "updates", kind: "nav", detail: updateAvailable ? "updates ready" : "" });
             r.push({ kind: "section", label: "diagnostics" });
@@ -939,9 +967,15 @@ ShellRoot {
         case "display-keep": keepDisplay(); return;
         case "display-revert": revertDisplay(); return;
         case "update-check": startUnit("spawn-update-check.service", "checking for updates…"); return;
+        case "auto-download": case "auto-install": case "auto-restart": {
+            const name = row.key.slice(5);
+            startUnit("spawn-update-set@" + name + "-" + (autoUpdate(name) ? "off" : "on") + ".service", "saving…");
+            return;
+        }
         case "update-apply":
             if (!confirmed("update-apply")) return;
-            startUnit("spawn-update-apply.service", "installing updates. spawn restarts by itself; the menu says when the console needs a restart."); return;
+            startUnit("spawn-update-apply.service", autoUpdate("restart") ? "installing updates. the console restarts by itself if an update needs it."
+                                                                         : "installing updates. spawn restarts by itself; the menu says when the console needs a restart."); return;
         case "diagnostics": startUnit("spawn-diagnostics.service", "saving diagnostics…"); return;
         case "reset-console": if (confirmed("reset-console")) push("reset"); return;
         case "reset-keep": case "reset-full": resetKeepWifi = row.key === "reset-keep"; push("reset-confirm"); return;

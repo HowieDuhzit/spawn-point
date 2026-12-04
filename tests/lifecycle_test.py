@@ -723,6 +723,56 @@ try:
     assert not (w.sys / 'var/lib/spawn-point/update/health-pending.json').exists() and not w.reboots()
     assert w.status('update')['message'] == 'update verified'
 
+    # ── automatic download / install / restart (Settings → Updates) ────────
+    w = World(base, 'prefs', conf)
+    prefs_file = w.sys / 'var/lib/spawn-point/update-prefs.json'
+    for bad in (['set'], ['set', 'everything-on'], ['set', 'download-yes'], ['set', 'download-on', 'extra']):
+        assert w.run(UPDATE, *bad).returncode == 2, bad
+    assert not prefs_file.exists()
+    ok(w.run(UPDATE, 'set', 'download-off'))
+    assert json.loads(prefs_file.read_text()) == {'download': False} and mode(prefs_file) == 0o644
+    assert w.status('update')['auto'] == {'download': False, 'install': True, 'restart': False}
+    appimages = lambda: [c for c in w.calls('curl') if c['args'][-1].endswith('.AppImage')]
+    publish(w, '0.7.50')
+    ok(w.run(UPDATE, 'check'))
+    st = w.status('update')
+    assert st['spawn']['available'] == '0.7.50' and st['spawn']['staged'] is False, st
+    assert 'Spawn 0.7.50 is available' in st['message'] and not appimages(), 'downloaded with automatic download off'
+    assert not (w.sys / 'opt/spawn.new').exists()
+    # automatic install off: the weekly run only looks
+    ok(w.run(UPDATE, 'set', 'install-off'))
+    assert json.loads(prefs_file.read_text()) == {'download': False, 'install': False}
+    ok(w.run(UPDATE, 'auto'))
+    assert not appimages() and b'"0.7.49"' in (w.sys / 'opt/spawn/resources/app.asar').read_bytes()
+    # installing from the menu downloads first
+    ok(w.run(UPDATE, 'apply'))
+    assert len(appimages()) == 1 and b'"0.7.50"' in (w.sys / 'opt/spawn/resources/app.asar').read_bytes()
+    assert w.status('update')['state'] == 'done' and not w.reboots(), 'a Spawn-only update never reboots'
+    # automatic restart: a system update reboots once it is installed
+    ok(w.run(UPDATE, 'set', 'restart-on'))
+    w.scenario['checkupdates'] = pending
+    w.save()
+    ok(w.run(UPDATE, 'apply'))
+    st = w.status('update')
+    assert len(w.reboots()) == 1 and st['state'] == 'rebooting' and st['system']['rebootRequired'] is True, st
+    # ...but not after a failed install
+    (w.sys / 'proc/sys/kernel/random/boot_id').write_text('boot-B\n')
+    (w.sys / 'var/lib/spawn-point/update/health-pending.json').unlink()
+    w.scenario.update({'checkupdates': {'rc': 0, 'out': 'mesa 26.0.1-1 -> 26.0.3-1\n'}, 'pacman_rc': 1})
+    w.save()
+    assert w.run(UPDATE, 'apply').returncode == 1 and len(w.reboots()) == 1
+    # update.conf sets the defaults; the menu's choice wins over it
+    w = World(base, 'prefs-conf', conf + 'AUTO_INSTALL=no\nAUTO_RESTART=yes\n')
+    publish(w, '0.7.50')
+    ok(w.run(UPDATE, 'auto'))
+    st = w.status('update')
+    assert st['auto'] == {'download': True, 'install': False, 'restart': True}, st
+    assert st['spawn']['staged'] is True and b'"0.7.49"' in (w.sys / 'opt/spawn/resources/app.asar').read_bytes()
+    ok(w.run(UPDATE, 'set', 'install-on'))
+    ok(w.run(UPDATE, 'auto'))
+    assert b'"0.7.50"' in (w.sys / 'opt/spawn/resources/app.asar').read_bytes()
+    assert w.status('update')['auto'] == {'download': True, 'install': True, 'restart': True}
+
     # ── every scenario stayed inside the seam ───────────────────────────────
     for log in base.glob('*/stub.log'):
         for line in log.read_text().splitlines():
@@ -801,13 +851,16 @@ const out = {alone: {}, chain: {}};
 for (const [key, rules] of [['alone', own], ['chain', chain]]) {
   const o = out[key];
   for (const unit of ['spawn-factory-reset@keep-wifi.service', 'spawn-factory-reset@full.service',
-                      'spawn-update-check.service', 'spawn-update-apply.service'])
+                      'spawn-update-check.service', 'spawn-update-apply.service',
+                      ...['download', 'install', 'restart'].flatMap((n) => [`spawn-update-set@${n}-on.service`, `spawn-update-set@${n}-off.service`])])
     o['start ' + unit] = decide(rules, MU, start(unit), 'spawn', good);
   o.stop = decide(rules, MU, {unit: 'spawn-update-apply.service', verb: 'stop'}, 'spawn', good);
   o.restart = decide(rules, MU, {unit: 'spawn-update-check.service', verb: 'restart'}, 'spawn', good);
   o.other = decide(rules, MU, start('sshd.service'), 'spawn', good);
   o.template = decide(rules, MU, start('spawn-factory-reset@evil.service'), 'spawn', good);
   o.auto = decide(rules, MU, start('spawn-update-auto.service'), 'spawn', good);
+  o.setother = decide(rules, MU, start('spawn-update-set@health-on.service'), 'spawn', good);
+  o.setbare = decide(rules, MU, start('spawn-update-set@.service'), 'spawn', good);
   o.diagnostics = decide(rules, MU, start('spawn-diagnostics.service'), 'spawn', good);
   o.nodetails = decide(rules, MU, {}, 'spawn', good);
   o.inactive = decide(rules, MU, start('spawn-update-check.service'), 'spawn', {...good, active: 'no'});
@@ -819,8 +872,9 @@ for (const [key, rules] of [['alone', own], ['chain', chain]]) {
 console.log(JSON.stringify(out));
 """
 MINE = ('spawn-factory-reset@keep-wifi.service', 'spawn-factory-reset@full.service',
-        'spawn-update-check.service', 'spawn-update-apply.service')
-DENIED = ('stop', 'restart', 'other', 'template', 'auto', 'nodetails', 'inactive', 'remote', 'nosession')
+        'spawn-update-check.service', 'spawn-update-apply.service',
+        *(f'spawn-update-set@{n}-{v}.service' for n in ('download', 'install', 'restart') for v in ('on', 'off')))
+DENIED = ('stop', 'restart', 'other', 'template', 'auto', 'setother', 'setbare', 'nodetails', 'inactive', 'remote', 'nosession')
 node = shutil.which('node')
 polkit_note = 'polkit check skipped (node absent)'
 if node:
@@ -851,11 +905,11 @@ if node:
         assert chain[case] == 'no', ('chain must deny', case, chain)
     assert chain['diagnostics'] == 'yes', '10 blocks a later rule unit'
     assert chain['admin'] == 'default', chain
-    polkit_note = ('polkit grants only start on the four units, silent otherwise; '
+    polkit_note = ('polkit grants only start on the four units and six update switches, silent otherwise; '
                    'in the 00/10/11/99 chain D2 diagnostics still passes and the rest is denied')
 
 print('PASS: lifecycle fail-closed seam; factory reset refuses without @factory, keep-wifi/full Wi-Fi and '
       'sign-in, boot rebuild restore; Spawn checksum/https/package-type rejected, atomic swap, prev rollback, '
       'failed-start revert; official feed SHA-512 and same-host; Spawn Point signed channel (unsigned, altered, '
       'out-of-area, symlink, traversal, setuid, version-mismatch rejected), install/remove/hook under one snapshot, '
-      'no downgrade, rollback holds the release; pacman with snapper pre-snapshot, boot-health rollback once only, hold; ' + polkit_note)
+      'no downgrade, rollback holds the release; automatic download/install/restart switches and update.conf defaults; pacman with snapper pre-snapshot, boot-health rollback once only, hold; ' + polkit_note)

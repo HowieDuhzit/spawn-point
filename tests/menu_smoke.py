@@ -89,6 +89,8 @@ SEAMS = {
                'readonly property var powerHelper: ' + recorder('power')),
     'status': ('readonly property string statusDir: "/run/spawn-point"',
                'readonly property string statusDir: "' + str(status_dir) + '"'),
+    'update-prefs': ('readonly property string updatePrefsPath: "/var/lib/spawn-point/update-prefs.json"',
+                     'readonly property string updatePrefsPath: "' + str(status_dir / 'update-prefs.json') + '"'),
     'volume': ('''    function setVolume(node, value: real, unmute: bool): void {
         node.audio.volume = value;
         if (unmute) node.audio.muted = false;
@@ -105,7 +107,7 @@ for name, (anchor, replacement) in SEAMS.items():
         raise SystemExit(f'menu_smoke: {name} seam anchor not found exactly once; refusing to run (it could act on the host)')
     qml = qml.replace(anchor, replacement)
 real_paths = ['systemctl', 'pkexec', 'hyprctl', 'loginctl', 'nmcli', 'bluetoothctl', 'wpctl', 'poweroff"]',
-              'spawn-display', 'spawn-power', '/usr/local/lib/spawn-kiosk', '/run/spawn-point',
+              'spawn-display', 'spawn-power', '/usr/local/lib/spawn-kiosk', '/run/spawn-point', '/var/lib/spawn-point',
               'Pipewire.defaultAudioSink', 'audio.volume =']
 left = [p for p in real_paths if p in qml]
 if left:
@@ -358,6 +360,14 @@ try:
     assert len(seam_calls('unit')) == 1 and call('pendingKey') == 'update-apply', 'install needs a second accept'
     call('input', 'accept')
     wait(lambda: len(seam_calls('unit')) == 2, 'update apply unit')
+    # Automatic download / install / restart: each switch starts its own root unit;
+    # the page follows the file that unit writes.
+    assert 'installs them by itself on sunday mornings.' in call('rowDump'), call('rowDump')
+    goto('auto-restart'); call('input', 'accept')
+    wait(lambda: seam_calls('unit')[-1:] == [['spawn-update-set@restart-on.service']], 'auto restart unit')
+    write_status('update-prefs.json', json.dumps({'restart': True, 'download': False}))
+    wait(lambda: 'restarts by itself when an update needs it' in call('rowDump'), 'update-prefs.json read')
+    assert 'updates download when you install them' in call('rowDump') and 'the console restarts if needed' in call('rowDump')
     shot('updates')
     # Finished, needs a restart: the row arms like any power action; back disarms it.
     write_status('update.json', json.dumps({'state': 'done', 'spawn': {'current': '0.9.2'},
@@ -375,7 +385,7 @@ try:
     call('close')
     assert is_true(call('openPage', 'system')) and call('page') == 'system'
     goto('diagnostics'); call('input', 'accept')
-    wait(lambda: len(seam_calls('unit')) == 3, 'diagnostics unit')
+    wait(lambda: len(seam_calls('unit')) == 4, 'diagnostics unit')
     assert 'saved to the usb stick' in call('rowDump')
     shot('system')
     write_status('update.json', json.dumps({'state': 'checking', 'spawn': {'current': '0.9.1'}, 'system': {}}))
@@ -402,12 +412,12 @@ try:
     shot('reset-confirm')
     goto('reset-go'); call('input', 'accept')
     time.sleep(.4)
-    assert len(seam_calls('unit')) == 3, 'arming the reset must not start it'
+    assert len(seam_calls('unit')) == 4, 'arming the reset must not start it'
     shot('reset-confirm-armed')
     call('input', 'accept')
-    wait(lambda: len(seam_calls('unit')) == 4, 'factory reset unit')
+    wait(lambda: len(seam_calls('unit')) == 5, 'factory reset unit')
     units = seam_calls('unit')
-    assert units == [['spawn-update-check.service'], ['spawn-update-apply.service'], ['spawn-diagnostics.service'],
+    assert units == [['spawn-update-check.service'], ['spawn-update-apply.service'], ['spawn-update-set@restart-on.service'], ['spawn-diagnostics.service'],
                      ['spawn-factory-reset@keep-wifi.service']], units
     real_unit_command = json.loads(re.search(r'powerCommand: (\[.*\])', original).group(1)) + ['start']
     assert real_unit_command + units[-1] == ['/usr/bin/systemctl', 'start', 'spawn-factory-reset@keep-wifi.service']

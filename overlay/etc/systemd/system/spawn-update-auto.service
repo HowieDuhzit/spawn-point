@@ -1,4 +1,5 @@
-# The weekly unattended run: check, then apply. Not startable by the kiosk user.
+# The weekly unattended run: check, then apply if automatic install is on
+# (Settings → Updates). Not startable by the kiosk user.
 [Unit]
 Description=Spawn Point: weekly update
 Wants=network-online.target

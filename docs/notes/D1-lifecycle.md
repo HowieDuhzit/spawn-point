@@ -105,7 +105,7 @@ the manifest and for the AppImage.
   apply takes `snapper -c root create --type pre`, arms the boot-health check,
   runs `pacman -Syu --noconfirm`, and then takes the matching post snapshot. The
   status then reports `system.rebootRequired: true`. Updates do not reboot on
-  their own.
+  their own unless auto restart is on (see L-ota-updates.md, automatic switches).
 - **`spawn-update-auto.timer`** runs check and apply every Sunday at 04:00, with
   up to an hour of random delay. It is persistent, so a missed run happens later.
 - **Owner rollback of Spawn:** run

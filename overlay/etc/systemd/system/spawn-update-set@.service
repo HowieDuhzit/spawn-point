@@ -1,0 +1,10 @@
+# Started by the kiosk overlay (Settings → Updates): turns one automatic update
+# step on or off. The instance is download|install|restart, then -on or -off;
+# spawn-update refuses anything else. Writes /var/lib/spawn-point/update-prefs.json.
+[Unit]
+Description=Spawn Point: update setting %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/spawn-kiosk/spawn-update set %i
+PrivateTmp=yes

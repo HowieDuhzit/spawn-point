@@ -8,11 +8,14 @@ Subcommands
   check            fetch Spawn's release feed (or the owner's pinned manifest) and
                    stage a verified release in /opt/spawn.new; fetch the signed
                    Spawn Point channel and stage a verified bundle; count pending
-                   system updates
+                   system updates. With automatic download off it only looks.
   apply            swap a staged Spawn into /opt/spawn (keeping /opt/spawn.prev);
                    install a staged Spawn Point bundle and run pacman -Syu, both
-                   under one snapper pre-snapshot and boot-health check
-  auto             check, then apply (the weekly timer)
+                   under one snapper pre-snapshot and boot-health check. With
+                   automatic download off it downloads first; with automatic
+                   restart on it reboots when the update needs it.
+  auto             check, then apply if automatic install is on (the weekly timer)
+  set NAME-on|off  the menu's choices: NAME is download, install or restart
   rollback-spawn   owner tool: put /opt/spawn.prev back
   health           boot-health check after a system update; rolls back once
   factory-reset M  M is keep-wifi or full; stage the factory root and reboot
@@ -133,6 +136,10 @@ UPDATE_DIR = '/var/lib/spawn-point/update'
 CONF = '/etc/spawn-point/update.conf'
 HEALTH_MARKER = UPDATE_DIR + '/health-pending.json'
 HOLD = UPDATE_DIR + '/system-hold.json'
+# The menu's automatic download / install / restart choices. Readable by the
+# overlay; only this helper (spawn-update-set@.service) writes it.
+PREFS = STATE_DIR + '/update-prefs.json'
+AUTO = {'download': 'AUTO_DOWNLOAD', 'install': 'AUTO_INSTALL', 'restart': 'AUTO_RESTART'}
 SWAP_MARKER = STATE_DIR + '/root-swap-pending.json'
 FACTORY_HOME = STATE_DIR + '/factory-home/spawn'
 NEXT, OLD_PREFIX = '@spawn-next', '@spawn-old-'
@@ -150,6 +157,7 @@ POINT_PREFIXES = ('etc/systemd/', 'etc/polkit-1/rules.d/', 'etc/udev/rules.d/', 
 SPAWN_FEED = 'https://spawnfile.io/desktop/releases/latest-linux.yml'
 DEFAULTS = {'SPAWN_MANIFEST_URL': '', 'SPAWN_FEED_URL': SPAWN_FEED, 'POINT_FEED_URL': '',
             'POINT_UPDATES': 'yes', 'SYSTEM_UPDATES': 'yes', 'AUTO_APPLY_SPAWN': 'yes',
+            'AUTO_DOWNLOAD': 'yes', 'AUTO_INSTALL': 'yes', 'AUTO_RESTART': 'no',
             'HEALTH_TIMEOUT_MINUTES': '10', 'HEALTH_STABLE_SECONDS': '30', 'HEALTH_POLL_SECONDS': '5',
             'SPAWN_START_SECONDS': '90'}
 
@@ -227,6 +235,14 @@ def config():
         except FileNotFoundError:
             pass
     return values
+
+
+def prefs(values):
+    """{download, install, restart}: the menu's choice, else update.conf, else the default."""
+    chosen = read_json(P(PREFS), {})
+    chosen = chosen if isinstance(chosen, dict) else {}
+    return {name: chosen[name] if isinstance(chosen.get(name), bool) else values[key] == 'yes'
+            for name, key in AUTO.items()}
 
 
 def number(values, key):
@@ -495,10 +511,13 @@ def extract_appimage(appimage, version):
     return new
 
 
+def spawn_staged(manifest):
+    return read_json(P(UPDATE_DIR + '/staged.json')) == manifest and os.path.isdir(P('/opt/spawn.new'))
+
+
 def stage_spawn(manifest):
     staging = P(UPDATE_DIR + '/staging')
-    staged = read_json(P(UPDATE_DIR + '/staged.json'))
-    if staged == manifest and os.path.isdir(P('/opt/spawn.new')):
+    if spawn_staged(manifest):
         return
     part = os.path.join(staging, 'Spawn.AppImage.part')
     rmtree(part)
@@ -658,10 +677,13 @@ def check_point_tree(tree, version):
     return release
 
 
+def point_staged(manifest):
+    return read_json(P(UPDATE_DIR + '/point-staged.json')) == manifest and os.path.isdir(P(UPDATE_DIR + '/point-new'))
+
+
 def stage_point(manifest):
-    staged = read_json(P(UPDATE_DIR + '/point-staged.json'))
     tree = P(UPDATE_DIR + '/point-new')
-    if staged == manifest and os.path.isdir(tree):
+    if point_staged(manifest):
         return
     staging = P(UPDATE_DIR + '/staging')
     part = os.path.join(staging, 'point.tar.xz.part')
@@ -802,7 +824,10 @@ def apply_root(lines, point, done):
 
 # ── update commands ─────────────────────────────────────────────────────────
 
-def cmd_check(values):
+def cmd_check(values, download=None):
+    """download: stage what is found; None follows the automatic download choice."""
+    auto = prefs(values)
+    download = auto['download'] if download is None else download
     current = installed_spawn_version()
     if values['SPAWN_MANIFEST_URL']:
         source, url, reader = 'pinned', values['SPAWN_MANIFEST_URL'], read_manifest
@@ -814,7 +839,7 @@ def cmd_check(values):
     point = {'current': installed_point().get('version'), 'available': None, 'staged': False,
              'source': 'signed' if values['POINT_FEED_URL'] and values['POINT_UPDATES'] == 'yes' else 'none'}
     messages, errors = [], []
-    status('update', state='checking', message='checking for updates', error=None, spawn=spawn, point=point)
+    status('update', state='checking', message='checking for updates', error=None, spawn=spawn, point=point, auto=auto)
     if not url:
         messages.append('Spawn: no update source configured')
     else:
@@ -827,9 +852,10 @@ def cmd_check(values):
                 messages.append(f'Spawn {held} failed to start earlier; waiting for a newer release')
             else:
                 spawn['available'] = manifest['version']
-                stage_spawn(manifest)
-                spawn['staged'] = True
-                messages.append(f'Spawn {manifest["version"]} is ready to install')
+                if download:
+                    stage_spawn(manifest)
+                spawn['staged'] = spawn_staged(manifest)
+                messages.append(f'Spawn {manifest["version"]} is ' + ('ready to install' if spawn['staged'] else 'available'))
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             errors.append(str(error))
     if point['source'] == 'signed':
@@ -844,9 +870,10 @@ def cmd_check(values):
                 messages.append(f'Spawn Point {manifest["version"]} was rolled back; waiting for a newer release')
             else:
                 point['available'] = manifest['version']
-                stage_point(manifest)
-                point['staged'] = True
-                messages.append(f'Spawn Point {manifest["version"]} is ready to install')
+                if download:
+                    stage_point(manifest)
+                point['staged'] = point_staged(manifest)
+                messages.append(f'Spawn Point {manifest["version"]} is ' + ('ready to install' if point['staged'] else 'available'))
         except Refused as refusal:
             messages.append(str(refusal))
         except (RuntimeError, OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
@@ -870,8 +897,14 @@ def cmd_check(values):
     return 1 if errors else 0
 
 
-def cmd_apply(values, include_spawn=True):
+def cmd_apply(values, include_spawn=True, fetched=False):
+    """fetched: a check that downloaded has just run (the weekly run)."""
     errors, done = [], []
+    auto = prefs(values)
+    if not (auto['download'] or fetched):
+        # Nothing downloads in the background: fetch what the last check found now.
+        if cmd_check(values, download=True):
+            errors.append((read_json(P(STATUS_DIR + '/update.json'), {}) or {}).get('error') or 'the download failed')
     if include_spawn:
         try:
             version = apply_spawn(values)
@@ -906,13 +939,36 @@ def cmd_apply(values, include_spawn=True):
         status('update', system={'rebootRequired': True, 'held': False, **({'pending': 0} if 'system updated' in finished else {})})
     status('update', state='error' if errors else 'done', error='; '.join(errors) or None,
            message='; '.join(done) or 'nothing to install')
+    if finished and not errors and auto['restart']:
+        # A failed install is left for someone to look at; the health check
+        # covers the boot either way.
+        status('update', state='rebooting', message='restarting to finish updating')
+        log('restarting to finish updating')
+        reboot()
     return 1 if errors else 0
 
 
 def cmd_auto(values):
-    check = cmd_check(values)
-    applied = cmd_apply(values, include_spawn=values['AUTO_APPLY_SPAWN'] == 'yes')
+    if not prefs(values)['install']:
+        return cmd_check(values)
+    check = cmd_check(values, download=True)
+    applied = cmd_apply(values, include_spawn=values['AUTO_APPLY_SPAWN'] == 'yes', fetched=True)
     return check or applied
+
+
+def cmd_set(values, args):
+    match = re.fullmatch(r'(download|install|restart)-(on|off)', args[0]) if len(args) == 1 else None
+    if not match:
+        print('usage: set download|install|restart-on|off', file=sys.stderr)
+        return 2
+    # Only what was chosen here is stored; the rest keeps following update.conf.
+    chosen = read_json(P(PREFS), {})
+    chosen = {k: v for k, v in chosen.items() if k in AUTO and isinstance(v, bool)} if isinstance(chosen, dict) else {}
+    chosen[match[1]] = match[2] == 'on'
+    write_json(P(PREFS), chosen)
+    status('update', auto=prefs(values))
+    log(f'automatic {match[1]} {match[2]}')
+    return 0
 
 
 # ── root swap (factory reset and boot-health rollback) ──────────────────────
@@ -1377,6 +1433,8 @@ def main(argv):
     values = config()
     if command == 'health':
         return cmd_health(values)
+    if command == 'set':
+        return cmd_set(values, rest)
     if command == 'rollback-spawn':
         try:
             with Lock():
