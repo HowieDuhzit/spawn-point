@@ -48,6 +48,15 @@ ShellRoot {
     property bool modeChosenAutomatically: false
     // name -> { percent (-1 unknown), charging, seen (ms) }
     property var batteries: ({})
+    // name -> controller family ("padinfo" from the broker): native-mode help per kind.
+    property var padFamilies: ({})
+    readonly property var nativeHelp: ({
+        xbox: "xbox  A press · B back · Y search · LB / RB page · RT / LT scroll · elite paddles back, search, page",
+        playstation: "playstation  ✕ press · ○ back · △ search · L1 / R1 page · touchpad: swipe to move, two fingers scroll, click to press · hold L2 and tilt to point · the light bar shows the mode",
+        switch: "switch  A press · B back · X search · L / R page · hold ZL and tilt to point · a single joy-con: SR press, SL back",
+        steam: "steam controller  left pad moves · right pad scrolls (flick it) · grips back, search, page · hold LT and tilt to point · quick access opens quick settings",
+        generic: "other controllers  d-pad / left stick move · bottom button press · right button back · top button search"
+    })
     property double clock: Date.now()
     property var profiles: []
     property bool profilesLoaded: false
@@ -795,6 +804,8 @@ ShellRoot {
             r.push({ kind: "info", label: "d-pad / stick move · A type · B delete · X space · Y close · start enter · LB shift · RB symbols" });
             r.push({ kind: "section", label: "native mode" });
             r.push({ kind: "info", label: "spawn reads the controller itself. d-pad / left stick move between buttons · A press · B back or close · Y search · LB / RB a screen up / down · right stick scrolls. in a game, the game has the controller and select opens spawn's own menu. guide opens this menu; hold it for quick settings." });
+            for (const fam of ["xbox", "playstation", "switch", "steam", "generic"])
+                if (Object.values(padFamilies).indexOf(fam) >= 0) r.push({ kind: "info", label: nativeHelp[fam] });
             r.push({ kind: "section", label: "game mode" });
             r.push({ kind: "info", label: "the controller goes straight to the game. with switch automatically on, game mode starts when a game reads the controller and ends when it stops. tap guide for quick settings; hold guide, or select + start, for this menu." });
         } else if (page === "controller-games") {
@@ -1098,6 +1109,10 @@ ShellRoot {
             const pct = parseInt(fields[1]);
             next[fields[0]] = { percent: isNaN(pct) ? -1 : pct, charging: fields[2] === "1", seen: Date.now() };
             batteries = next; clock = Date.now();
+        } else if (verb === "padinfo" && fields.length >= 2) {
+            const next = Object.assign({}, padFamilies);
+            next[fields[0]] = fields[1];
+            padFamilies = next;
         } else if (verb === "lowbattery" && fields.length >= 2) {
             showToast(fields[0] + " battery low · " + fields[1] + "%. charge it soon.");
         } else if (verb === "profile") {

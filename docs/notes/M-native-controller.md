@@ -31,16 +31,35 @@ Guards, because a wrong rename would stop Spawn starting:
 
 Where it runs: `prepare.py` (ISO payload), `spawn-update` for each new Spawn release before it goes live, and `ota/post-install.sh` on consoles updated over the air (the reboot that finishes the update starts Spawn with it). `spawn-update` and `spawn-health` read Spawn's version from `app.asar`, else `spawn.asar`.
 
+## Per-controller support (1.0.12)
+
+The first version read the controller in the page through the Gamepad API. That only covers what Chromium maps to its "standard" layout: nothing from a PlayStation touchpad, any gyro, Steam trackpads or grips, and Chromium doesn't map the Steam Controller at all. So the broker now drives native mode. It reads every controller's evdev devices directly, which it does anyway, and `padnative.py` turns them into actions (`nav up|down|left|right|press|back|search`, `nav page ±1`, `nav scroll DX DY`, `nav point X Y`, `nav point end`). These go out on the broker socket; `spawn-pad/main.js` relays them to the page, and the page answers `buzz` after a real move. Spawn's own rail and games still read the pad through the Gamepad API, because it stays ungrabbed.
+
+Event codes come from the kernel driver sources (master, read 2026-12-03); recorded in `padnative.py`:
+
+| Controller | Driver | What native mode uses |
+|---|---|---|
+| Xbox (One/Series, Elite) | xpad, hid-microsoft | standard codes; Elite paddles `BTN_GRIPL/R/L2/R2`; Series Share is `KEY_RECORD` (unused); rumble |
+| DualShock 4, DualSense (Edge) | hid-playstation | gamepad plus separate `… Touchpad` (MT slots, `BTN_LEFT` click, `INPUT_PROP_BUTTONPAD`) and `… Motion Sensors` (gyro `ABS_RX/RY/RZ`, 1024 per °/s); Edge paddles `BTN_TRIGGER_HAPPY3/4`; lightbar `inputN:rgb:indicator` (DualSense) or `inputN:red/green/blue` (DS4); rumble |
+| Switch Pro, Joy-Con (L)/(R), NSO pads | hid-nintendo | **positional**: A is `BTN_EAST`, B is `BTN_SOUTH`. ZL/ZR digital. `… (IMU)` motion device (gyro 14247 per °/s; X toward the triggers, Y left, Z up, so yaw is `ABS_RZ`). A lone Joy-Con (L): SL/SR are `BTN_TR`/`BTN_TR2`. A lone Joy-Con (R): its stick is `ABS_RX/RY`. Rumble |
+| Switch 2 Pro, Joy-Con 2, GameCube | Switch 2 driver (upstream Oct–Nov 2026, "preliminary") | **by label**: A is `BTN_SOUTH`. Grips `BTN_GRIPL/R`, Joy-Con 2 (L) SL/SR `BTN_GRIPR/GRIPR2`. No IMU device yet. **Not in the console's kernel (7.2.8) today.** |
+| Steam Controller (2015) | hid-steam | left pad as `BTN_DPAD_*`; right pad `ABS_RX/RY` + `BTN_THUMB2` touch; grips `BTN_GRIPL/R`; triggers `ABS_HAT2X/Y`; `Steam Controller Motion Sensors`. No rumble through the kernel |
+| Steam Controller (2026), Steam Deck | hid-steam | pads `ABS_HAT0` (left) and `ABS_HAT1` (right); four grips; quick access `BTN_BASE`; rumble. **2026 controller (28de:1302–1305) not in the console's kernel today**; with lizard mode on it only reports after holding Start, so udev turns `hid_steam.lizard_mode` off |
+
+Access: udev already opened joystick nodes to the kiosk group. `71-spawn-gamepad.rules` now also opens input devices whose parent driver is `playstation|sony|nintendo|steam`, so a laptop touchpad is never included (the broker checks the driver too). It makes the PlayStation lightbar writable and turns hid-steam's lizard mode off. The OTA post-install reloads the rules.
+
+Untested on hardware: everything here. In particular the gyro direction and scale for PlayStation and Steam (pitch `ABS_RX`, yaw `ABS_RY` is a guess from the axis order), the trackpad step size and trackball feel, and whether Spawn games also react to the touchpad (it is grabbed in native mode, so the desktop pointer doesn't move).
+
 ## Pieces
 
 - `gamepad.py`: native mode = ungrabbed, nothing emitted, Guide as in pointer mode; a mouse again while another window (the sign-in pane) is active; a key-map profile still wins. Writes `mouse|native|native-paused|game` to `$XDG_RUNTIME_DIR/spawn-point/padmode`; `native-paused` while the menu, keyboard, quick panel or sign-in pointer holds the pad, because Chromium's view of a grabbed pad is frozen at the grab (a held d-pad would keep repeating). The page doesn't use `document.hasFocus()` for this: removing a focused game frame leaves it false until something is clicked. Overlay verb `mode mouse|native|game`; `state … native=0|1`.
 - `spawn-pad/main.js` (Spawn's main process): `session.registerPreloadScript` for `preload.js`; `spawn-point:pad` IPC answers and announces the mode, from `padmode` (stat-polled every 200 ms).
-- `spawn-pad/preload.js` (top frame on spawn.co only): Gamepad API polling on animation frames; spatial focus (nearest ahead, sideways miss weighted 4×; left/right stay in the row); dialogs keep the focus and close on B (Escape, then their close button); stands aside for pointer lock, fullscreen, Spawn's rail, a focused game frame, or a live game frame on top in the middle of the window. After any pause (off, paused, standing aside) a pad's first frame is a baseline, and a button or stick counts only once it has been seen released or centred, so nothing held through the pause fires or repeats.
+- `spawn-pad/preload.js` (top frame on spawn.co only): acts on the broker's `nav` lines (until 1.0.12 it polled the Gamepad API itself); spatial focus (nearest ahead, sideways miss weighted 4×; left/right stay in the row); dialogs keep the focus and close on B (Escape, then their close button); stands aside for pointer lock, fullscreen, Spawn's rail, a focused game frame, or a live game frame on top in the middle of the window. The broker lets go of everything held when native mode pauses or ends.
 - `shell.qml`: one "controller" choice (pointer / native / game) in the main menu, Settings → Controller and the quick panel, and a native-mode help section.
 
 ## Tests
 
-`tests/pad_test.py`: the shim on a temp tree (stand-in binary with the version string and fuse wire), `main.js` under node with a fake `electron`, and `preload.js` in headless Chromium over a CDP pipe against a local fixture page with no network. `tests/gamepad_smoke.py` covers the cycle, the padmode file and the sign-in fallback; `tests/menu_smoke.py` the menu choice.
+`tests/padnative_test.py`: each controller family's codes through `padnative.py`. `tests/pad_test.py`: the shim on a temp tree (stand-in binary with the version string and fuse wire), `main.js` under node with a fake `electron`, and `preload.js` in headless Chromium over a CDP pipe against a local fixture page with no network. `tests/gamepad_smoke.py` covers the cycle, the padmode file and the sign-in fallback; `tests/menu_smoke.py` the menu choice.
 
 ## Still needs a console
 

@@ -2,3 +2,13 @@ SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="spawn-
 # The gamepad broker (kiosk user, spawn-gamepad group) creates its virtual mouse
 # and keyboard through uinput. Only the kiosk account is in this group.
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="spawn-gamepad", MODE="0660", OPTIONS+="static_node=uinput"
+# Native controller mode reads a controller's other input devices too: the
+# PlayStation touchpad and the motion sensors of PlayStation, Switch and Steam
+# controllers. Only under those controller drivers, never a laptop touchpad.
+SUBSYSTEM=="input", KERNEL=="event*", DRIVERS=="playstation|sony|nintendo|steam", GROUP="spawn-gamepad", MODE="0660"
+# The broker colours a PlayStation lightbar by controller mode.
+SUBSYSTEM=="leds", DRIVERS=="playstation|sony", RUN+="/bin/sh -c 'cd /sys%p && for f in brightness multi_intensity; do [ -e $$f ] && chgrp spawn-gamepad $$f && chmod g+w $$f; done; true'"
+# The Steam Controller (2026) and Steam Deck report as a gamepad only with
+# hid-steam's keyboard-and-mouse emulation ("lizard mode") off. The console
+# makes its own pointer, so turn it off for every Steam controller.
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="hid_steam", RUN+="/bin/sh -c '[ -w /sys/module/hid_steam/parameters/lizard_mode ] && echo 0 > /sys/module/hid_steam/parameters/lizard_mode; true'"

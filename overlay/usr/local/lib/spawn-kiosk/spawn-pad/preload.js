@@ -2,18 +2,23 @@
 //
 // Loaded into Spawn's frames by ./main.js (a session preload, beside Spawn's
 // own). It acts only in the top frame on spawn.co, and only while the broker
-// reports native mode. It reads the controller through the Gamepad API, as a
-// game would:
-//   d-pad / left stick   move to the nearest button or link that way
-//   A                    press it (in a text field, the on-screen keyboard opens)
-//   B                    close a dialog, or go back
-//   Y                    search
-//   LB / RB              a screen up / down
-//   right stick          scroll
+// reports native mode. The broker reads every controller (gamepad.py with
+// padnative.py: Xbox, PlayStation, Switch, Steam and any other pad, with
+// their touchpads, gyro and paddles) and sends what to do, over
+// spawn-point:pad-nav:
+//   up|down|left|right   move to the nearest button or link that way
+//   press                press it (in a text field, the on-screen keyboard opens)
+//   back                 close a dialog, or go back
+//   search               open search
+//   page -1|1            a screen up / down
+//   scroll DX DY         scroll what the focus is in, by pixels
+//   point X Y            point at a spot (fractions of the window): what is
+//                        there takes the focus; "point end" stops
+// After a move it asks for a short rumble (spawn-point:pad-buzz).
 // It stands aside whenever something else has the controller: while a game
 // fills the window, pointer lock or fullscreen is on, or Spawn's own rail is
-// open (Select opens it; Spawn reads the controller there itself). Guide,
-// Select + Start and L3 + R3 stay the console's (gamepad.py).
+// open (Select opens it; Spawn reads the controller there itself through the
+// Gamepad API).
 //
 // The page structure this relies on (checked against www.spawn.co,
 // 2026-12-03): real <a href>/<button> elements throughout, horizontal game
@@ -34,36 +39,41 @@ const TARGETS = [
 const MODALS = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 const RAIL = '[data-testid="rail-room"], [data-rail-recent="column"]';
 const TEXT = /^(?:text|search|email|url|tel|password|number)$/;
-const BUTTON = { a: 0, b: 1, y: 3, lb: 4, rb: 5, up: 12, down: 13, left: 14, right: 15 };
-const FIRST_REPEAT = 400, REPEAT = 130;  // ms, holding a direction
-const SCROLL = 1600;                     // px per second, right stick fully over
 const STYLE = `
 html.spawn-point-pad *:focus:not(iframe) { outline: 3px solid #fff !important; outline-offset: 3px !important; }
 html.spawn-point-pad * { scroll-margin: 96px 64px; }
+#spawn-point-pointer { position: fixed; z-index: 2147483647; width: 22px; height: 22px; margin: -11px 0 0 -11px;
+  border: 3px solid #fff; border-radius: 50%; box-shadow: 0 0 0 2px rgba(0,0,0,.6); pointer-events: none; display: none; }
 `;
 
 if (globalThis.top === globalThis && HOSTS.test(location.hostname)) start();
 
 function start() {
   let on = false;
-  let frame = 0;
-  let then = 0;
-  // pad index -> { states: buttons at the last frame, armed: buttons seen up
-  // since the baseline, sticks: [left, right] seen centred since then }
-  const seen = new Map();
-  const hold = { dir: null, next: 0 };
-  let aside = false;
 
   ipcRenderer.invoke(CHANNEL).then(set, () => {});
   ipcRenderer.on(CHANNEL, (_event, value) => set(value));
+  ipcRenderer.on(CHANNEL + '-nav', (_event, line) => {
+    if (!on || typeof line !== 'string' || standingAside()) {
+      pointer(null);
+      return;
+    }
+    const [verb, ...args] = line.split(' ');
+    if (move.directions.includes(verb)) {
+      if (move(verb)) ipcRenderer.send(CHANNEL + '-buzz');
+    } else if (verb === 'press') activate();
+    else if (verb === 'back') back();
+    else if (verb === 'search') search();
+    else if (verb === 'page') page(Number(args[0]) < 0 ? -1 : 1);
+    else if (verb === 'scroll') scroll(Number(args[0]) || 0, Number(args[1]) || 0);
+    else if (verb === 'point') pointAt(args[0] === 'end' ? null : [Number(args[0]), Number(args[1])]);
+  });
   document.addEventListener('DOMContentLoaded', mark);
 
   function set(value) {
     on = value === true;
-    seen.clear();
-    hold.dir = null;
     mark();
-    if (on && !frame) frame = requestAnimationFrame(poll);
+    if (!on) pointer(null);
   }
 
   function mark() {
@@ -75,86 +85,6 @@ function start() {
       style.id = 'spawn-point-pad';
       style.textContent = STYLE;
       document.head.append(style);
-    }
-  }
-
-  function poll(now) {
-    frame = 0;
-    if (!on) return;
-    frame = requestAnimationFrame(poll);
-    const dt = Math.min(0.05, (now - then) / 1000);
-    then = now;
-    if (document.hidden) return;
-    let pads;
-    try {
-      pads = navigator.getGamepads();
-    } catch {
-      return;
-    }
-    // Away (a game or Spawn's rail has the controller): forget the pads, and
-    // on return every button and stick starts again from a baseline. (While
-    // the console menu or keyboard holds the pad, the broker reports
-    // native-paused and this loop stops: what Chromium reports for a grabbed
-    // pad is frozen at the grab, and set() starts a new baseline after.)
-    if (standingAside()) {
-      if (!aside) {
-        aside = true;
-        seen.clear();
-        hold.dir = null;
-      }
-      return;
-    }
-    aside = false;
-    const pressed = new Set();
-    const down = new Set();
-    let lx = 0, ly = 0, rx = 0, ry = 0;
-    for (const pad of pads) {
-      if (!pad || !pad.connected || pad.mapping !== 'standard') continue;
-      const states = pad.buttons.map((button) => button.pressed);
-      const [ax = 0, ay = 0, bx = 0, by = 0] = pad.axes;
-      const sticks = [Math.hypot(ax, ay), Math.hypot(bx, by)];
-      let known = seen.get(pad.index);
-      if (!known) {
-        // The baseline: a button already down (the L3 + R3 that switched
-        // modes, an A that closed the console menu) counts once it is let go.
-        seen.set(pad.index, { states, armed: states.map((state) => !state), sticks: sticks.map((v) => v < 0.3) });
-        continue;
-      }
-      states.forEach((state, i) => {
-        if (!state) known.armed[i] = true;
-        else if (known.armed[i]) {
-          down.add(i);
-          if (!known.states[i]) pressed.add(i);
-        }
-      });
-      sticks.forEach((v, i) => { if (v < 0.3) known.sticks[i] = true; });
-      known.states = states;
-      if (known.sticks[0] && sticks[0] > Math.hypot(lx, ly)) [lx, ly] = [ax, ay];
-      if (known.sticks[1] && sticks[1] > Math.hypot(rx, ry)) [rx, ry] = [bx, by];
-    }
-    if (pressed.has(BUTTON.a)) activate();
-    else if (pressed.has(BUTTON.b)) back();
-    else if (pressed.has(BUTTON.y)) search();
-    else if (pressed.has(BUTTON.lb) || pressed.has(BUTTON.rb)) page(pressed.has(BUTTON.rb) ? 1 : -1);
-    steer(direction(down, lx, ly), now);
-    scroll(rx, ry, dt);
-  }
-
-  function direction(down, x, y) {
-    for (const name of ['up', 'down', 'left', 'right'])
-      if (down.has(BUTTON[name])) return name;
-    if (Math.hypot(x, y) < 0.5) return null;
-    return Math.abs(x) > Math.abs(y) ? (x < 0 ? 'left' : 'right') : (y < 0 ? 'up' : 'down');
-  }
-
-  function steer(dir, now) {
-    if (dir !== hold.dir) {
-      hold.dir = dir;
-      hold.next = now + FIRST_REPEAT;
-      if (dir) move(dir);
-    } else if (dir && now >= hold.next) {
-      hold.next = now + REPEAT;
-      move(dir);
     }
   }
 }
@@ -234,9 +164,10 @@ function current(items) {
   return item;
 }
 
+// Returns true when the focus moved.
 function move(dir) {
   const items = targets(modal() || document);
-  if (!items.length) return;
+  if (!items.length) return false;
   const from = current(items);
   scrolledAway = false;
   if (!from) {
@@ -244,13 +175,19 @@ function move(dir) {
     // thing in view, in reading order (rows 24 px tall, then left to right).
     const visible = items.filter((i) => inView(i.r));
     visible.sort((a, b) => (Math.floor(a.r.top / 24) - Math.floor(b.r.top / 24)) || (a.r.left - b.r.left));
-    if (visible.length) focus(visible[0].el);
-    return;
+    if (!visible.length) return false;
+    focus(visible[0].el);
+    return true;
   }
   const best = nearest(from.r, items.filter((i) => i !== from), dir);
-  if (best) focus(best.el);
-  else window.scrollBy({ top: { up: -1, down: 1 }[dir] * innerHeight * 0.4 || 0, behavior: 'smooth' });
+  if (best) {
+    focus(best.el);
+    return true;
+  }
+  window.scrollBy({ top: { up: -1, down: 1 }[dir] * innerHeight * 0.4 || 0, behavior: 'smooth' });
+  return false;
 }
+move.directions = ['up', 'down', 'left', 'right'];
 
 // The nearest target ahead: its near edge past ours in that direction, scored
 // by the gap along the way plus four times the sideways miss, so moving down
@@ -347,10 +284,8 @@ function page(sign) {
   window.scrollBy({ top: sign * innerHeight * 0.8, behavior: 'smooth' });
 }
 
-// The right stick scrolls what the focus is in: a shelf sideways, else the page.
-function scroll(x, y, dt) {
-  const curve = (v) => (Math.abs(v) < 0.18 ? 0 : Math.sign(v) * ((Math.abs(v) - 0.18) / 0.82) ** 2);
-  const dx = curve(x) * SCROLL * dt, dy = curve(y) * SCROLL * dt;
+// Scroll what the focus is in: a shelf sideways, else the page.
+function scroll(dx, dy) {
   if (!dx && !dy) return;
   scrolledAway = true;
   if (dx) {
@@ -362,6 +297,43 @@ function scroll(x, y, dt) {
     const pane = scroller(document.activeElement, 'y');
     if (pane) pane.scrollTop += dy;
     else window.scrollBy(0, dy);
+  }
+}
+
+// Pointing (gyro, held trigger): a ring where it points, and the target
+// under it takes the focus, so A presses it.
+function pointer(at) {
+  let ring = document.getElementById('spawn-point-pointer');
+  if (!at) {
+    if (ring) ring.style.display = 'none';
+    return;
+  }
+  if (!ring && document.body) {
+    ring = document.createElement('div');
+    ring.id = 'spawn-point-pointer';
+    document.body.append(ring);
+  }
+  if (ring) {
+    ring.style.left = at[0] + 'px';
+    ring.style.top = at[1] + 'px';
+    ring.style.display = 'block';
+  }
+}
+
+function pointAt(fraction) {
+  if (!fraction || !fraction.every(Number.isFinite)) {
+    pointer(null);
+    return;
+  }
+  const x = Math.min(1, Math.max(0, fraction[0])) * innerWidth;
+  const y = Math.min(1, Math.max(0, fraction[1])) * innerHeight;
+  pointer([x, y]);
+  const scope = modal() || document;
+  const hit = targets(scope).filter((i) => i.r.left <= x && x <= i.r.right && i.r.top <= y && y <= i.r.bottom)
+    .sort((a, b) => a.r.width * a.r.height - b.r.width * b.r.height)[0];
+  if (hit && document.activeElement !== hit.el) {
+    hit.el.focus({ preventScroll: true, focusVisible: true });
+    ipcRenderer.send(CHANNEL + '-buzz');
   }
 }
 

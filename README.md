@@ -46,7 +46,7 @@ The menu also has **Settings** for Wi-Fi, Bluetooth, audio, the controller, the 
 
 ### Native controls
 
-Click both sticks once from the pointer to get **native controls**: Spawn itself reads the controller, the way a game would, and you move around it like a console menu.
+Click both sticks once from the pointer to get **native controls**: you move around Spawn like a console menu.
 
 | To… | Press |
 |---|---|
@@ -55,9 +55,18 @@ Click both sticks once from the pointer to get **native controls**: Spawn itself
 | Close a window, or go back | **B** |
 | Search | **Y** |
 | A screen up or down | **LB** / **RB** |
-| Scroll | **Right stick** |
+| Scroll | **Right stick**, or **RT** / **LT** |
+
+Each kind of controller adds its own:
+
+- **Xbox:** Elite paddles go back, search and page.
+- **PlayStation (DualShock 4, DualSense):** ✕ presses, ○ goes back, △ searches. Swipe the **touchpad** to move, scroll with two fingers, click it to press. **Hold L2 and tilt** the controller to point at something. The light bar shows the mode: blue pointer, purple native, green game.
+- **Switch (Pro Controller, Joy-Con):** Nintendo's way round, **A** presses and **B** goes back, X searches. **Hold ZL and tilt** to point. A single Joy-Con works too: SR presses, SL goes back.
+- **Steam Controller and Steam Deck:** the left pad moves, the right pad scrolls like a trackball (flick it), the grips go back, search and page, **hold LT and tilt** to point, and quick access opens quick settings.
 
 In a game, the game has the controller, and **Select** opens Spawn's own menu (home, people, settings). The console menu is still on **Guide**. Click both sticks again for plain game controls, and once more for the pointer.
+
+Switch 2 controllers and the 2026 Steam Controller need a newer Linux kernel than the console has today. Until a system update brings one, the 2026 Steam Controller only works as its own built-in mouse and keyboard, and Switch 2 controllers may not work at all.
 
 ### Talk to Spawn
 

@@ -20,7 +20,7 @@ root = pathlib.Path(__file__).resolve().parents[1]
 header = pathlib.Path('/usr/include/linux/input-event-codes.h').read_text()
 header += pathlib.Path('/usr/include/linux/input.h').read_text()  # FF_* codes
 E = types.SimpleNamespace(**{m[1]: int(m[2], 0) for m in re.finditer(
-    r'#define\s+((?:EV|BTN|KEY|ABS|REL|FF)_[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+|\d+)\b', header)})
+    r'#define\s+((?:EV|BTN|KEY|ABS|REL|FF|SYN|INPUT_PROP)_[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+|\d+)\b', header)})
 assert E.EV_FF == 0x15 and E.FF_RUMBLE == 0x50
 
 
@@ -46,7 +46,10 @@ class Dev:
         if s.ff:
             caps[E.EV_FF] = [E.FF_RUMBLE, E.FF_GAIN]
         return caps
-    def absinfo(s, code): return Info(0, 255) if code in (E.ABS_Z, E.ABS_RZ) else Info(-32768, 32767)
+    def absinfo(s, code):
+        if code in (E.ABS_Z, E.ABS_RZ): return Info(0, 255)
+        if code in (E.ABS_HAT0X, E.ABS_HAT0Y): return Info(-1, 1)  # a d-pad hat
+        return Info(-32768, 32767)
     def grab(s): s.grabbed = True
     def ungrab(s): s.grabbed = False
     def fileno(s): return s._r
@@ -311,19 +314,21 @@ with tempfile.TemporaryDirectory() as tmp:
     keyboard.log.clear(); mouse.log.clear()
 
     # L3 + R3 cycles mouse, native and game mode. Native: ungrabbed, nothing
-    # emitted, Guide still a menu tap, and the padmode file says so for Spawn.
+    # through uinput but "nav" lines for the page, Guide still a menu tap, and
+    # the padmode file says so for Spawn.
     def l3r3(): press(E.BTN_THUMBL); press(E.BTN_THUMBR); release(E.BTN_THUMBL); release(E.BTN_THUMBR)
     padmode = pathlib.Path(gp.HOST.runtime(), 'padmode')
     broker.publish_mode()
     assert padmode.read_text() == 'mouse\n'
     l3r3()
-    assert broker.native_mode and broker.route() == 'game' and link.sent[-1] == 'toast controller drives spawn · L3+R3 for game controls'
+    assert broker.native_mode and broker.route() == 'native' and link.sent[-1] == 'toast controller drives spawn · L3+R3 for game controls'
     assert link.sent[-2] == 'state mouse=0 speed=1.00 rumble=1 automode=1 native=1', link.sent[-2]
     broker.sync_grabs(); broker.publish_mode()
     assert not pad.dev.grabbed and padmode.read_text() == 'native\n', 'native mode leaves the pad to Spawn'
     mouse.log.clear(); keyboard.log.clear()
     press(E.BTN_SOUTH); release(E.BTN_SOUTH); broker.abs_event(pad, E.ABS_HAT0Y, 1); broker.abs_event(pad, E.ABS_HAT0Y, 0)
-    assert not mouse.log and not keyboard.log, 'native mode emits nothing: the page reads the pad'
+    assert not mouse.log and not keyboard.log, 'native mode emits nothing through uinput'
+    assert [l for l in link.sent if l.startswith('nav ')][-2:] == ['nav press', 'nav down'], link.sent[-4:]
     press(E.BTN_MODE); release(E.BTN_MODE)
     assert broker.menu and menu['log'][-1] == ('toggle',), 'Guide tap opens the menu in native mode'
     broker.publish_mode()
@@ -340,7 +345,7 @@ with tempfile.TemporaryDirectory() as tmp:
     press(E.BTN_SELECT); release(E.BTN_SELECT)
     assert link.sent[-1] == 'select', 'Select cancels the sign-in from native mode'
     broker.hypr.active = ('Spawn', 'Spawn')
-    assert broker.route() == 'game' and not broker.wants_grab()
+    assert broker.route() == 'native' and not broker.wants_grab()
     broker.hypr.active = None
     mouse.log.clear()
     # Native preference survives a restart; L3 + R3 again: plain game mode.
@@ -520,7 +525,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert gp.read_battery(gp.HOST, '/dev/input/event99') == (80, False)
     (supply / 'capacity_level').unlink(); (supply / 'capacity').write_text('80\n')
     blink.sent.clear(); bb.on_line('hello')
-    assert blink.sent[:3] == ['state mouse=1 speed=1.00 rumble=1 automode=1 native=0', 'gamemode auto\t0', 'profile none\tauto'], blink.sent
+    assert [l for l in blink.sent if not l.startswith('padinfo ')][:3] == ['state mouse=1 speed=1.00 rumble=1 automode=1 native=0', 'gamemode auto\t0', 'profile none\tauto'], blink.sent
     assert 'battery Fake Pad\t9\t0' in blink.sent
 
     # ================= 2.2: automatic mouse/game switching =================
@@ -535,7 +540,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def tick_watch(seconds):
         aclock.t += seconds; ab.timers(aclock.t); ab.sync_grabs()
     tick_watch(0)
-    assert ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
+    assert ab.mouse_mode and [l for l in alink.sent if not l.startswith('padinfo ')][:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
     assert apad.dev.grabbed
     # Chromium opens the joydev node while we hold the grab (open is not blocked by EVIOCGRAB).
     (spawn_fd / '31').symlink_to('/dev/input/js0')
@@ -553,7 +558,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tick_watch(1.0)
     assert ab.held, 'one closed scan is not a release (page reloads reopen it)'
     alink.sent.clear(); tick_watch(1.0)
-    assert not ab.held and ab.mouse_mode and alink.sent[:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
+    assert not ab.held and ab.mouse_mode and [l for l in alink.sent if not l.startswith('padinfo ')][:2] == ['gamemode auto\t0', 'state mouse=1 speed=1.00 rumble=1 automode=1 native=0'], alink.sent
     # A reload inside the debounce window does not flap.
     (helper_fd / '12').symlink_to('/dev/hidraw3')
     tick_watch(1.0)
@@ -706,6 +711,84 @@ with tempfile.TemporaryDirectory() as tmp:
     pb.step(timeout=0.5)
     assert [(c, v) for t, c, v in pmouse.log if t == E.EV_KEY] == [(E.BTN_LEFT, 1), (E.BTN_LEFT, 0)], pmouse.log
 
+    # ---- native mode across a controller's devices (padnative.py): a DualSense
+    # gamepad and its touchpad and motion sensors share one HID parent, the
+    # touchpad is read (and grabbed) only in native mode, a laptop touchpad
+    # never; the lightbar follows the mode; buzz rumbles the pad that moved.
+    hid = sysfs / 'devices/hid/0005:054C:0CE6.0001'
+    (hid / 'driver').parent.mkdir(parents=True)
+    (sysfs / 'bus/hid/drivers/playstation').mkdir(parents=True)
+    (hid / 'driver').symlink_to(sysfs / 'bus/hid/drivers/playstation')
+    laptop_hid = sysfs / 'devices/i2c/SYNA0001'
+    laptop_hid.mkdir(parents=True)
+    (sysfs / 'bus/i2c/drivers/i2c_hid_acpi').mkdir(parents=True)
+    (laptop_hid / 'driver').symlink_to(sysfs / 'bus/i2c/drivers/i2c_hid_acpi')
+    for n, parent in ((60, hid), (61, hid), (62, hid), (63, laptop_hid)):
+        (parent / f'input{n}').mkdir()
+        (sysfs / 'class/input' / f'event{n}').mkdir(parents=True)
+        (sysfs / 'class/input' / f'event{n}' / 'device').symlink_to(parent / f'input{n}')
+        (parent / f'input{n}' / 'device').symlink_to(parent)
+    leds = sysfs / 'class/leds'
+    (leds / 'input60:rgb:indicator').mkdir(parents=True)
+    for f in ('multi_intensity', 'brightness'):
+        (leds / 'input60:rgb:indicator' / f).write_text('0')
+    (leds / 'input61:white:player-1').mkdir()  # another device's LED: untouched
+    class Rich(Dev):
+        def __init__(s, path, name, caps, props=(), vendor=0x054c, product=0x0ce6, ranges=None):
+            super().__init__(path, name, ff=True)
+            s._caps, s._props, s.ranges = caps, list(props), ranges or {}
+            s.info = types.SimpleNamespace(vendor=vendor, product=product)
+        def capabilities(s): return s._caps
+        def input_props(s): return s._props
+        def absinfo(s, code):
+            return Info(*s.ranges[code]) if code in s.ranges else Dev.absinfo(s, code)
+    nb, nlink, nmouse, nkeyboard = make_broker()
+    sense = Rich('/dev/input/event60', 'DualSense Wireless Controller',
+                 {E.EV_KEY: [E.BTN_SOUTH, E.BTN_EAST, E.BTN_MODE], E.EV_FF: [E.FF_RUMBLE]})
+    dpad = nb.adopt(sense.path, sense)
+    assert dpad.family == 'playstation' and 'padinfo DualSense Wireless Controller\tplaystation' in nlink.sent
+    assert (leds / 'input60:rgb:indicator/multi_intensity').read_text() == '0 64 255', 'pointer mode: blue'
+    touch = Rich('/dev/input/event61', 'DualSense Wireless Controller Touchpad',
+                 {E.EV_KEY: [E.BTN_LEFT], E.EV_ABS: [E.ABS_MT_SLOT, E.ABS_MT_POSITION_X, E.ABS_MT_POSITION_Y]},
+                 [E.INPUT_PROP_BUTTONPAD], ranges={E.ABS_MT_POSITION_X: (0, 1919), E.ABS_MT_POSITION_Y: (0, 1079)})
+    motion = Rich('/dev/input/event62', 'DualSense Wireless Controller Motion Sensors',
+                  {E.EV_ABS: [E.ABS_X, E.ABS_RX, E.ABS_RY, E.ABS_RZ]}, [E.INPUT_PROP_ACCELEROMETER])
+    laptop = Rich('/dev/input/event63', 'SYNA0001 Touchpad',
+                  {E.EV_KEY: [E.BTN_LEFT], E.EV_ABS: [E.ABS_MT_POSITION_X]}, [E.INPUT_PROP_BUTTONPAD], vendor=0x06cb)
+    assert nb.adopt_extra(touch.path, touch).source.kind == 'touchpad'
+    assert nb.adopt_extra(motion.path, motion).source.kind == 'motion'
+    assert nb.adopt_extra(laptop.path, laptop) is None and laptop.path not in nb.extras, 'a laptop touchpad is never read'
+    assert nb.owner(nb.extras[touch.path]) is dpad, 'the touchpad belongs to the pad beside it'
+    nb.sync_grabs()
+    assert dpad.dev.grabbed and not touch.grabbed, 'pointer mode: the touchpad stays the desktop\'s'
+    nb.on_line('mode native'); nb.sync_grabs(); nb.publish_mode(); nb.tick(nb.clock())
+    assert not dpad.dev.grabbed and touch.grabbed, 'native mode: the pad is Spawn\'s, the touchpad the page\'s'
+    assert (leds / 'input60:rgb:indicator/multi_intensity').read_text() == '170 0 255', 'native mode: purple'
+    assert (leds / 'input61:white:player-1').is_dir() and not (leds / 'input61:white:player-1/brightness').exists()
+    class Ev:
+        def __init__(s, t, c, v): s.type, s.code, s.value = t, c, v
+    touch.feed(Ev(E.EV_KEY, E.BTN_LEFT, 1), Ev(E.EV_KEY, E.BTN_LEFT, 0), Ev(E.EV_SYN, 0, 0))
+    nb.extra_events(nb.extras[touch.path])
+    assert nlink.sent[-1] == 'nav press', 'a touchpad click reaches the page'
+    nb.key_event(dpad, E.BTN_EAST, 1); nb.key_event(dpad, E.BTN_EAST, 0)
+    assert nlink.sent[-1] == 'nav back', 'the pad itself reaches the page too'
+    writes = len(sense.writes)
+    nb.on_line('buzz')
+    assert len(sense.writes) == writes + 1 and sense.writes[-1][0] == E.EV_FF, 'buzz: a rumble on the pad that moved'
+    nb.on_line('mode game'); nb.sync_grabs(); nb.publish_mode(); nb.tick(nb.clock())
+    assert not touch.grabbed and (leds / 'input60:rgb:indicator/multi_intensity').read_text() == '0 200 80', 'game: green'
+    count = len(nlink.sent)
+    touch.feed(Ev(E.EV_KEY, E.BTN_LEFT, 1)); nb.extra_events(nb.extras[touch.path])
+    assert len(nlink.sent) == count, 'outside native mode the touchpad tells the page nothing'
+    nb.drop(touch.path)
+    assert touch.path not in nb.extras
+    # Steam quick access opens the quick panel, through the broker.
+    nb.on_line('mode native')
+    steam = Rich('/dev/input/event70', 'Steam Controller', {E.EV_KEY: [E.BTN_SOUTH, E.BTN_BASE]}, vendor=0x28de, product=0x1302)
+    spad = nb.adopt(steam.path, steam)
+    nb.key_event(spad, E.BTN_BASE, 1); nb.key_event(spad, E.BTN_BASE, 0)
+    assert nlink.sent[-1] == 'quick toggle', 'quick access: the console\'s quick settings'
+
     # Shipped default: automatic switching off, because Spawn's own pages hold
     # every pad open (pad-edge telemetry). A Spawn process holding the pad at
     # startup must leave mouse mode alone; only L3+R3 changes it.
@@ -725,12 +808,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not db.mouse_mode and not dpad.dev.grabbed, 'L3+R3 still hands the pad to the game'
     (spawn_fd / '31').unlink()
 
-    for b in (broker, ib, rb, bb, ab, pb, db):
+    for b in (broker, ib, rb, bb, ab, pb, db, nb):
         b.link.server.close(); b.link._peer.close()
 
 print('PASS: controller broker: mouse mode (point, RT boost, deadzone, scroll, click/drag, keys), '
       'on-screen keyboard routing and typing, menu priority, no stuck buttons, L3+R3 mouse/native/game cycle '
-      '(native: ungrabbed, padmode file, a mouse over the sign-in pane), persisted settings; '
+      '(native: ungrabbed, nav lines, padmode file, a mouse over the sign-in pane; a DualSense touchpad and motion '
+      'sensors by HID parent, never a laptop touchpad, touchpad grabbed only in native, lightbar by mode, buzz rumble, '
+      'Steam quick access), persisted settings; '
       'Guide tap/hold timing (game mode: tap quick panel, hold menu) and quick-panel routing, rumble (FF_RUMBLE, rate limit, setting), '
       'idle activity (rate-limited), battery parsing and low-battery notice (fake sysfs), auto mouse/game switching with debounce '
       'and manual pin (fake /proc), profiles (load, override, pin, mapping, mouse look) chosen from '

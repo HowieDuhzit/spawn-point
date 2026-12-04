@@ -122,6 +122,7 @@ assert (resources / 'spawn.asar').is_file() and not (resources / 'app.asar').exi
 assert '/usr/local/lib/spawn-kiosk/spawn-pad/main.js' in (resources / 'app/boot.js').read_text()
 assert _json.loads((resources / 'app/package.json').read_text())['main'] == 'boot.js'
 assert {'usr/local/lib/spawn-kiosk/spawn-pad/shim', 'usr/local/lib/spawn-kiosk/spawn-pad/main.js',
-        'usr/local/lib/spawn-kiosk/spawn-pad/preload.js'} <= set(ota_release['files'])
+        'usr/local/lib/spawn-kiosk/spawn-pad/preload.js', 'usr/local/lib/spawn-kiosk/padnative.py'} <= set(ota_release['files'])
+assert 'DRIVERS=="playstation|sony|nintendo|steam"' in (payload_root / 'etc/udev/rules.d/71-spawn-gamepad.rules').read_text()
 assert ota_release['files']['usr/local/lib/spawn-kiosk/spawn-pad/shim']['mode'] == 0o755
 print('PASS: Spawn Point branding, Wi-Fi step order, unencrypted default, NM handoff, menu key bypasses inhibitors, splash, icon, hostname, settings menu, OTA release record, voice prompts and speech payload, native controller hook')

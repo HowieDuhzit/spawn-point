@@ -32,8 +32,8 @@ SHIM, MAIN, PRELOAD = PAD / 'shim', PAD / 'main.js', PAD / 'preload.js'
 for script in (MAIN, PRELOAD):
     subprocess.run(['node', '--check', str(script)], check=True)
 preload = PRELOAD.read_text()
-assert not any(s in preload for s in ('fetch(', 'XMLHttpRequest', 'WebSocket', 'eval(', 'new Function', 'innerHTML')), \
-    'the page script reads the controller and moves focus, nothing else'
+assert not any(s in preload for s in ('fetch(', 'XMLHttpRequest', 'WebSocket', 'eval(', 'new Function', 'innerHTML', 'getGamepads')), \
+    'the page script moves focus on the broker\'s word, nothing else'
 assert "require('electron')" in preload and preload.count('require(') == 1
 assert 'registerPreloadScript' in MAIN.read_text() and "'spawn-point:pad'" in MAIN.read_text()
 update = (ROOT / 'overlay/usr/local/lib/spawn-kiosk/spawn-update').read_text()
@@ -121,33 +121,52 @@ with tempfile.TemporaryDirectory() as tmp:
 # ---- main.js under node, with a fake electron ----------------------------------------
 FAKE_MAIN = r'''
 const Module = require('module');
+const net = require('net');
+const fs = require('fs');
 const calls = [];
 const sent = [];
+const listeners = {};
 let ready;
 const fake = {
   app: { whenReady: () => ({ then: (f) => { ready = f; } }) },
-  ipcMain: { handle: (channel, f) => calls.push(['handle', channel, f]) },
+  ipcMain: { handle: (channel, f) => calls.push(['handle', channel, f]), on: (channel, f) => { listeners[channel] = f; } },
   session: { defaultSession: { registerPreloadScript: (s) => calls.push(['preload', s]) } },
   webContents: { getAllWebContents: () => [{ isDestroyed: () => false, send: (c, v) => sent.push([c, v]) }] },
 };
 const resolve = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) { return request === 'electron' ? 'electron' : resolve.call(this, request, ...rest); };
 require.cache.electron = { id: 'electron', filename: 'electron', loaded: true, exports: fake };
-require(process.argv[2]);
-const fs = require('fs');
-const mode = process.env.XDG_RUNTIME_DIR + '/spawn-point/padmode';
+const dir = process.env.XDG_RUNTIME_DIR + '/spawn-point';
+fs.mkdirSync(dir, { recursive: true });
+// A stand-in broker socket: it says "nav ..." and hears "buzz".
+const heard = [];
+let client;
+const server = net.createServer((c) => { client = c; c.setEncoding('utf8'); c.on('data', (d) => heard.push(d)); });
+server.listen(dir + '/controller.sock');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const mode = dir + '/padmode';
 (async () => {
+  require(process.argv[2]);
   const handle = calls.find((c) => c[0] === 'handle');
   const out = { channel: handle[1], before: handle[2]() };
   ready();
   out.preload = calls.find((c) => c[0] === 'preload')[1];
-  fs.mkdirSync(process.env.XDG_RUNTIME_DIR + '/spawn-point', { recursive: true });
+  for (let i = 0; i < 50 && !client; i++) await wait(50);
+  client.write('nav down\nstate mouse=1\n');            // native off: dropped
+  await wait(200);
+  out.offSent = sent.slice();
   fs.writeFileSync(mode + '.tmp', 'native\n'); fs.renameSync(mode + '.tmp', mode);
-  await new Promise((r) => setTimeout(r, 1500));
+  await wait(800);
   out.after = handle[2]();
+  client.write('nav down\nbattery x\nnav scr');           // a line split across reads
+  client.write('oll 0 12\n');
+  await wait(200);
   out.sent = sent.slice();
+  listeners['spawn-point:pad-buzz']();
+  await wait(200);
+  out.heard = heard.join('');
   fs.writeFileSync(mode + '.tmp', 'game\n'); fs.renameSync(mode + '.tmp', mode);
-  await new Promise((r) => setTimeout(r, 1500));
+  await wait(800);
   out.sent2 = sent.slice();
   console.log(JSON.stringify(out));
   process.exit(0);
@@ -162,8 +181,11 @@ with tempfile.TemporaryDirectory() as tmp:
     out = json.loads(result.stdout)
     assert out['channel'] == 'spawn-point:pad' and out['before'] is False, out
     assert out['preload'] == {'type': 'frame', 'id': 'spawn-point-pad', 'filePath': str(PRELOAD)}, out
-    assert out['after'] is True and out['sent'] == [['spawn-point:pad', True]], out
-    assert out['sent2'] == [['spawn-point:pad', True], ['spawn-point:pad', False]], out
+    assert out['offSent'] == [], ('nav lines reach no page while native mode is off', out)
+    assert out['after'] is True, out
+    assert out['sent'] == [['spawn-point:pad', True], ['spawn-point:pad-nav', 'down'], ['spawn-point:pad-nav', 'scroll 0 12']], out
+    assert out['heard'] == 'buzz\n', ('the page\'s buzz goes back to the broker', out)
+    assert out['sent2'][-1] == ['spawn-point:pad', False], out
 
 # ---- preload.js in headless Chromium --------------------------------------------------
 FIXTURE = '''<!doctype html><html><head><meta charset="utf-8"><style>
@@ -191,13 +213,15 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sheet.st
 </script></body></html>'''
 
 HARNESS = '''
-window.__pad = { buttons: Array(17).fill(false), axes: [0, 0, 0, 0] };
 window.__native = false;
-Navigator.prototype.getGamepads = () => [{ index: 0, connected: true, mapping: 'standard', axes: __pad.axes,
-  buttons: __pad.buttons.map((p) => ({ pressed: p, value: p ? 1 : 0 })) }];
+window.__buzz = 0;
 const fakeElectron = { ipcRenderer: {
   invoke: async (channel) => channel === 'spawn-point:pad' && window.__native,
-  on: (channel, f) => { if (channel === 'spawn-point:pad') window.__setNative = (v) => f({}, v); },
+  on: (channel, f) => {
+    if (channel === 'spawn-point:pad') window.__setNative = (v) => f({}, v);
+    if (channel === 'spawn-point:pad-nav') window.__nav = (line) => f({}, line);
+  },
+  send: (channel) => { if (channel === 'spawn-point:pad-buzz') window.__buzz += 1; },
 } };
 (function (require, location) {
 %s
@@ -276,92 +300,92 @@ else:
             assert cdp.js('location.protocol') == 'file:', 'the local fixture, never the network'
             cdp.js(HARNESS % preload)
             active = lambda: cdp.js('document.activeElement.id || document.activeElement.tagName')
-            def press(index, hold=0.06):
-                cdp.js(f'__pad.buttons[{index}] = true'); time.sleep(hold)
-                cdp.js(f'__pad.buttons[{index}] = false'); time.sleep(0.25)
-            UP, DOWN, LEFT, RIGHT, A, B, Y, SELECT = 12, 13, 14, 15, 0, 1, 3, 8
+            def nav(line):
+                cdp.js(f'__nav({json.dumps(line)})'); time.sleep(0.12)
+            buzz = lambda: cdp.js('__buzz')
 
-            press(DOWN)
+            nav('down')
             assert active() == 'BODY', 'native mode off: the page script does nothing'
             cdp.js('__native = true; __setNative(true)'); time.sleep(0.2)
             assert cdp.js("document.documentElement.classList.contains('spawn-point-pad')")
-            press(DOWN)
-            assert active() == 'home', ('first press: the first thing in reading order, past the warm game frame', active())
-            press(RIGHT); press(RIGHT)
+            nav('down')
+            assert active() == 'home', ('first move: the first thing in reading order, past the warm game frame', active())
+            assert buzz() == 1, 'a move asks for a rumble'
+            nav('right'); nav('right')
             assert active() == 'search', active()
-            press(DOWN)
+            nav('down')
             assert active() == 's1c0', ('down from the search box: the card under it', active())
-            press(RIGHT); press(RIGHT)
+            nav('right'); nav('right')
             assert active() == 's1c2', active()
-            press(LEFT); press(LEFT)
+            nav('left'); nav('left')
             assert active() == 's1c0', active()
-            press(LEFT)
-            assert active() == 's1c0', 'left at the start of a shelf goes nowhere'
-            press(DOWN)
+            count = buzz(); nav('left')
+            assert active() == 's1c0' and buzz() == count, 'left at the start of a shelf goes nowhere, and no rumble'
+            nav('down')
             assert active() == 's2c0', ('down: the next shelf, same column', active())
-            press(RIGHT, hold=0.9)
-            moved = int(active()[3:])
-            assert moved >= 3, ('holding right repeats', active())
-            for _ in range(9):
-                press(RIGHT)
+            for _ in range(10):
+                nav('right')
             assert active() == 's2c8', ('the far end of the shelf, scrolled into view', active())
             assert cdp.js("document.getElementById('s2').scrollLeft") > 0, 'the shelf scrolled to the focus'
-            press(RIGHT)
+            nav('right')
             assert active() == 's2c8', 'right at the end of a shelf stays in the row'
-            press(UP)
+            left = cdp.js("document.getElementById('s2').scrollLeft")
+            nav('scroll -200 0')
+            assert cdp.js("document.getElementById('s2').scrollLeft") < left, 'sideways scroll moves the shelf the focus is in'
+            top = cdp.js('scrollY'); nav('scroll 0 300')
+            assert cdp.js('scrollY') > top, 'up and down scroll the page'
+            nav('up')
             assert active().startswith('s1c'), active()
-            press(A)
-            assert cdp.js('location.hash') == '#' + active(), 'A follows the link'
-            press(B)
-            assert cdp.js('location.hash') == '', 'B goes back'
-            # Y: search, a dialog; moves stay inside it; B closes it and lets go of the text box.
-            press(Y)
-            assert active() == 'search' and cdp.js("getComputedStyle(sheet).display") == 'block', 'Y opens search'
-            press(DOWN)
+            nav('press')
+            assert cdp.js('location.hash') == '#' + active(), 'press follows the link'
+            nav('back')
+            assert cdp.js('location.hash') == '', 'back goes back'
+            # Pointing (gyro): the target under the point takes the focus.
+            cdp.js('scrollTo(0, 0)'); time.sleep(0.2)
+            r = cdp.js("(() => { const b = document.getElementById('login').getBoundingClientRect(); "
+                       "return [(b.left + b.width / 2) / innerWidth, (b.top + b.height / 2) / innerHeight]; })()")
+            count = buzz(); nav(f'point {r[0]:.4f} {r[1]:.4f}')
+            assert active() == 'login' and buzz() == count + 1, ('pointing focuses what is under it', active())
+            assert cdp.js("getComputedStyle(document.getElementById('spawn-point-pointer')).display") == 'block'
+            nav('point end')
+            assert cdp.js("getComputedStyle(document.getElementById('spawn-point-pointer')).display") == 'none'
+            assert active() == 'login', 'what it pointed at keeps the focus'
+            # Search, a dialog; moves stay inside it; back closes it and lets go of the text box.
+            nav('search')
+            assert active() == 'search' and cdp.js("getComputedStyle(sheet).display") == 'block', 'search opens'
+            nav('down')
             assert active() in ('r1', 'r2'), ('the open dialog holds the focus', active())
-            press(B); time.sleep(0.2)
-            assert cdp.js("getComputedStyle(sheet).display") == 'none', 'B closes the dialog'
+            nav('back'); time.sleep(0.2)
+            assert cdp.js("getComputedStyle(sheet).display") == 'none', 'back closes the dialog'
             assert active() == 'BODY', ('no text box left focused (no surprise keyboard)', active())
             # Stands aside: Spawn's own rail, a live game frame with the focus.
-            press(DOWN); start = active()
+            nav('down'); start = active()
             cdp.js("const r = document.createElement('div'); r.dataset.testid = 'rail-room'; r.style.cssText = 'width:200px;height:200px';"
                    "r.id = 'rail'; document.body.prepend(r)")
-            press(DOWN); press(A)
+            nav('down'); nav('press')
             assert active() == start and cdp.js('location.hash') == '', 'the rail has the controller'
             cdp.js("document.getElementById('rail').remove()")
             cdp.js("const g = document.createElement('iframe'); g.id = 'game'; g.srcdoc = 'game';"
                    "g.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:10000';"
                    "document.body.append(g); g.focus()")
-            press(DOWN); press(B)
+            nav('down'); nav('back'); nav('point 0.5 0.5')
             assert active() == 'game', ('a game has the controller', active())
-            cdp.js("document.getElementById('game').remove(); document.body.focus()"); time.sleep(0.2)
-            press(DOWN)
+            cdp.js("document.getElementById('game').remove(); document.body.focus()")
+            nav('down')
             assert active() != 'BODY', ('back to the page once the game is gone', active())
-            # A button already down when native mode starts is no press.
-            cdp.js('__setNative(false)'); time.sleep(0.1)
-            cdp.js('__pad.buttons[0] = true; __setNative(true)'); time.sleep(0.3)
-            cdp.js('__pad.buttons[0] = false'); time.sleep(0.2)
-            assert cdp.js('location.hash') == '', 'held A from before does not click'
-            # A direction held through a pause (Chromium's view of a grabbed
-            # pad is frozen) moves nothing until it is let go and pressed again.
-            cdp.js('__setNative(false)'); time.sleep(0.1); held = active()
-            cdp.js(f'__pad.buttons[{DOWN}] = true; __setNative(true)'); time.sleep(0.8)
-            assert active() == held, ('a stale held d-pad does not repeat', active())
-            cdp.js(f'__pad.buttons[{DOWN}] = false'); time.sleep(0.1)
-            press(DOWN)
-            assert active() != held, 'pressed again, it moves'
             # Off again: nothing moves, the focus ring style goes.
             cdp.js('__setNative(false)'); before = active()
-            press(DOWN)
+            nav('down')
             assert active() == before and not cdp.js("document.documentElement.classList.contains('spawn-point-pad')")
-            press(SELECT)
+            nav('bogus 1 2'); nav('scroll x y')
         finally:
             cdp.close()
-    print('PASS: native controller page script (headless chromium, CDP pipe, local fixture): off until the broker says '
-          'native, reading-order start past the warm game frame, shelves (down keeps the column, left/right stay in the '
-          'row, hold repeats, scrolls to the focus), A follows, B back, Y search dialog holds focus and B closes it without '
-          'a keyboard, stands aside for the rail and a focused game, buttons and directions held through a pause ignored')
+    print('PASS: native controller page script (headless chromium, CDP pipe, local fixture, driven by broker nav lines): '
+          'off until the broker says native, reading-order start past the warm game frame, shelves (down keeps the column, '
+          'left/right stay in the row, scrolls to the focus), rumble asked only for real moves, scroll (shelf / page), '
+          'press follows, back, pointing focuses what is under it, search dialog holds focus and back closes it without '
+          'a keyboard, stands aside for the rail and a focused game')
 
 print('PASS: native controller hook: shim (app.asar renamed spawn.asar unchanged + resources/app, version follows, '
-      'idempotent, --remove, stock for an untested Electron or the asar-only fuse, other resources/app left alone), main.js (preload registered, padmode relayed over IPC), wiring (spawn-update, OTA hook, '
+      'idempotent, --remove, stock for an untested Electron or the asar-only fuse, other resources/app left alone), main.js (preload registered, padmode relayed over IPC, broker nav lines relayed only in native mode, buzz back), wiring (spawn-update, OTA hook, '
       'prepare.py, broker padmode)')

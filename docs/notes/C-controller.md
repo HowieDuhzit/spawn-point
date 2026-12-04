@@ -127,3 +127,7 @@ In game mode (normal controller, after L3 + R3 or a pinned profile), a Guide **t
 ## Native mode (2026-12-03)
 
 L3 + R3 now cycles mouse → native → game. Native mode leaves the pad ungrabbed like game mode, but Spawn's pages read it through a page script that moves focus between Spawn's buttons and links. Guide works as in mouse mode, and while another window such as the sign-in pane is active the pad is a mouse again. A matched or pinned key-map profile still wins. The broker publishes the mode in `$XDG_RUNTIME_DIR/spawn-point/padmode`. Details and the research behind it are in [M-native-controller.md](M-native-controller.md).
+
+## Per-controller native controls (2026-12-03)
+
+Native mode is now driven by the broker. `padnative.py` reads each controller's devices (Xbox paddles, the PlayStation touchpad, gyro, lightbar, Switch A/B the Nintendo way round, Steam trackpads and grips) and sends `nav` lines that the page carries out. Codes, sources and gaps are in [M-native-controller.md](M-native-controller.md).

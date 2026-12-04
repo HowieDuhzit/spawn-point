@@ -493,7 +493,10 @@ try:
 
     # Controller: battery, automatic switching, rumble, game profiles (all over the fake broker).
     broker_say('battery Fixture Pad\t80\t0'); broker_say('battery Spare Pad\t-1\t1'); broker_say('gamemode auto\t0')
+    broker_say('padinfo Fixture Pad\tplaystation'); broker_say('padinfo Spare Pad\tswitch')
     assert is_true(call('openPage', 'controller'))
+    wait(lambda: '✕ press' in call('rowDump') and 'single joy-con' in call('rowDump'), 'native help for the connected controllers')
+    assert 'steam controller' not in call('rowDump') and 'elite paddles' not in call('rowDump'), 'only for what is connected'
     wait(lambda: 'Fixture Pad  80%' in call('rowDump') and 'Spare Pad  level unknown · charging' in call('rowDump'), 'battery rows')
     goto('automode'); call('input', 'accept')
     goto('rumble'); call('input', 'accept')
@@ -661,7 +664,7 @@ try:
     broker.close(); ime.close(); speaker.close()
     print('PASS: QML load/render, fonts/logo, navigation, settings pages (live, no scanning), openPage/notify IPC, '
           'display apply/keep/timeout/back-revert, power timers, updates page (spawn/spawn point/system, restart arming), update toasts and main-menu install/restart, main-menu pointer/native/game choice + L3+R3 tip, diagnostics/status files, '
-          'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles, quick panel, '
+          'factory reset (two confirmations, keep-wifi), controller battery/automode/rumble/profiles/native help per controller, quick panel, '
           'low-battery toast, controller Select cancels sign-in, voice prompts toggle/setup/listening notice, speech (menu reading, spoken notices, voice, quiet listening toast, setup), keyboard ↔ broker and input-method socket protocols, reboot/poweroff confirmation (all seams stubbed)')
 finally:
     process.terminate()

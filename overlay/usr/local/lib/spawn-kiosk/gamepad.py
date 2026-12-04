@@ -18,11 +18,13 @@ priority first:
   it works with the on-screen keyboard up too.
 - game mode with a key-map profile: the controller is grabbed and mapped to
   keys, mouse buttons and mouse look, for keyboard-only games.
-- native mode: the controller is left alone, and Spawn's pages read it
-  through the Gamepad API: spawn-pad/preload.js moves focus between buttons
-  and links, and games and Spawn's own in-world rail read it as in game
-  mode. Guide works as in mouse mode. While another window is active (the
-  sign-in pane), the controller is a mouse again. The mode is published in
+- native mode: the controller is left alone, so games and Spawn's own
+  in-world rail read it as in game mode, and padnative.py turns each
+  controller's controls (sticks, touchpads, gyro, paddles) into actions that
+  spawn-pad/preload.js carries out on Spawn's pages: "nav ..." lines on this
+  socket, which spawn-pad/main.js passes on. Guide works as in mouse mode.
+  While another window is active (the sign-in pane), the controller is a
+  mouse again. The mode is published in
   $XDG_RUNTIME_DIR/spawn-point/padmode (mouse, native, native-paused or
   game), which spawn-pad/main.js passes on to the pages.
 - game mode: the controller is left alone so games read it directly.
@@ -41,6 +43,7 @@ reads keyboards or mice; it only creates its own two virtual devices.
 The overlay talks to the broker over a user-only Unix socket, one line per
 message:
   overlay -> broker: "key NAME", "osk 1|0", "mouse 1|0", "mode mouse|native|game",
+                     "buzz" (spawn-pad: the page moved the focus; a short rumble),
                      "speed F", "hello",
                      "quick 1|0", "profile ID|auto|none", "profiles?",
                      "rumble 1|0", "automode 1|0"
@@ -52,6 +55,8 @@ message:
                      "battery NAME\tPERCENT|-1\tCHARGING", "lowbattery NAME\tPERCENT",
                      "profile NAME|none\tauto|pinned", "profiles JSON",
                      "gamemode auto|manual\t0|1" (1 = not mouse mode: game or native),
+                     "nav ACTION" (native mode: padnative.py),
+                     "padinfo NAME\tFAMILY" (xbox, playstation, switch, steam, generic),
                      "activity" (any pad input, in any mode, at most once per
                      20 s: the idle monitor's only sign of a controller-only
                      game, since an ungrabbed pad gives Hyprland no input)
@@ -63,8 +68,12 @@ import re
 import select
 import socket
 import subprocess
+import sys
 import time
 from evdev import InputDevice, list_devices, ecodes as E
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import padnative  # noqa: E402  (beside this file)
 
 try:
     from evdev import UInput
@@ -589,6 +598,11 @@ class Pad:
             self.ff = ff is not None and E.FF_RUMBLE in dev.capabilities().get(E.EV_FF, [])
         except (OSError, AttributeError):
             self.ff = False
+        info = getattr(dev, 'info', None)
+        vendor, product = getattr(info, 'vendor', 0), getattr(info, 'product', 0)
+        self.family = padnative.family(vendor, product, self.name)
+        self.source = padnative.Source(dev, 'pad', self.family, product)
+        self.source.pad = self
 
     def trigger(self, axis, button):
         return 1.0 if button in self.held else self.axes[axis].value
@@ -602,6 +616,58 @@ class Pad:
             self.dev.write(E.EV_FF, self.effect, 1)
         except (OSError, AttributeError, TypeError):
             self.ff = False  # the driver refused; stop trying
+
+
+class Extra:
+    """A controller's other input device: a PlayStation touchpad, or motion
+    sensors (PlayStation, Switch, Steam). Read in native mode; the touchpad
+    is grabbed then, so it doesn't also move the desktop pointer."""
+    def __init__(self, dev, kind, parent):
+        self.dev, self.parent = dev, parent
+        info = getattr(dev, 'info', None)
+        fam = padnative.family(getattr(info, 'vendor', 0), getattr(info, 'product', 0))
+        self.source = padnative.Source(dev, kind, fam, getattr(info, 'product', 0))
+        self.source.pad = None
+
+
+def hid_parent(host, path):
+    """The HID device a pad's input devices share (its gamepad, touchpad and
+    motion sensors are siblings under it), and that device's driver."""
+    try:
+        parent = os.path.realpath(os.path.join(host.sys, 'class', 'input', os.path.basename(path), 'device', 'device'))
+    except OSError:
+        return None, ''
+    driver = os.path.join(parent, 'driver')
+    return parent, os.path.basename(os.path.realpath(driver)) if os.path.exists(driver) else ''
+
+
+LIGHTBAR = {'mouse': (0, 64, 255), 'native': (170, 0, 255), 'game': (0, 200, 80)}
+
+
+def set_lightbar(host, path, rgb):
+    """A PlayStation pad's lightbar, by controller mode. hid-playstation names
+    the LEDs after the gamepad's input device: inputN:rgb:indicator (DualSense,
+    multicolour) or inputN:red / :green / :blue (DualShock 4). udev gives the
+    kiosk group write access (71-spawn-gamepad.rules)."""
+    try:
+        name = os.path.basename(os.path.realpath(os.path.join(host.sys, 'class', 'input', os.path.basename(path), 'device')))
+        leds = os.path.join(host.sys, 'class', 'leds')
+        entries = [e for e in os.listdir(leds) if e.startswith(name + ':')]
+    except OSError:
+        return
+    for entry in entries:
+        base = os.path.join(leds, entry)
+        try:
+            if os.path.exists(os.path.join(base, 'multi_intensity')):
+                with open(os.path.join(base, 'multi_intensity'), 'w') as f:
+                    f.write('%d %d %d' % rgb)
+                with open(os.path.join(base, 'brightness'), 'w') as f:
+                    f.write('255')
+            elif entry.rsplit(':', 1)[-1] in ('red', 'green', 'blue'):
+                with open(os.path.join(base, 'brightness'), 'w') as f:
+                    f.write(str(rgb[('red', 'green', 'blue').index(entry.rsplit(':', 1)[-1])]))
+        except OSError:
+            continue
 
 
 # Automatic mouse/game switching watches which processes hold the pad. Spawn's
@@ -778,6 +844,7 @@ class Broker:
         self.virtual = virtual if virtual is not None else Virtual()
         self.link = link if link is not None else Link()
         self.pads = {}
+        self.extras = {}         # path -> Extra
         self.grabbed = set()
         self.menu = False
         self.osk = False
@@ -805,6 +872,8 @@ class Broker:
         self.active = None
         self.profile_sent = None
         self.padmode = None      # what the padmode file says
+        self.native = padnative.Native(self.link.send, self.quick_toggle, self.clock)
+        self.native_on = False   # native route at the last loop
         self.refresh_profile(announce=False)
 
     # -- modes ---------------------------------------------------------------
@@ -835,23 +904,28 @@ class Broker:
             return 'mouse'
         if self.profile_mode:
             return 'profile'
-        if self.native_mode and self.virtual.ready and self.hypr.active and self.hypr.title is None:
-            return 'mouse'  # the sign-in pane: Spawn's page script can't drive it
+        if self.native_mode:
+            if self.virtual.ready and self.hypr.active and self.hypr.title is None:
+                return 'mouse'  # the sign-in pane: Spawn's page script can't drive it
+            return 'native'
         return 'game'
 
     def wants_grab(self):
-        return self.route() != 'game'
+        return self.route() not in ('game', 'native')
 
     def publish_mode(self):
         """Tell Spawn's pages (spawn-pad/main.js) whether native mode is on:
         native-paused while the menu, keyboard, quick panel or sign-in pointer
         holds the pad (Chromium's view of a grabbed pad is frozen)."""
         if self.native_mode:
-            mode = 'native' if self.route() == 'game' else 'native-paused'
+            mode = 'native' if self.route() == 'native' else 'native-paused'
         else:
             mode = self.mode_name()
         if mode == self.padmode:
             return
+        for path, pad in self.pads.items():
+            if pad.family == 'playstation':
+                set_lightbar(self.host, path, LIGHTBAR[self.mode_name()])
         directory = self.host.runtime()
         try:
             os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -885,6 +959,7 @@ class Broker:
         self.link.send(self.gamemode_line())
         self.link.send(self.profile_line())
         for pad in self.pads.values():
+            self.link.send(f'padinfo {pad.name}\t{pad.family}')
             if pad.battery is not None:
                 self.link.send(self.battery_line(pad))
 
@@ -1036,28 +1111,54 @@ class Broker:
                                                     separators=(',', ':'), ensure_ascii=False))
         elif verb == 'hello':
             self.status()
+        elif verb == 'buzz':
+            last = self.native.last
+            self.rumble(last.pad if last is not None else None)
 
     # -- devices ---------------------------------------------------------------
     def adopt(self, path, dev):
         pad = self.pads[path] = Pad(dev, device_nodes(self.host, path))
+        pad.parent = hid_parent(self.host, path)[0]
         self.next_battery = 0.0
+        self.link.send(f'padinfo {pad.name}\t{pad.family}')
+        if pad.family == 'playstation':
+            set_lightbar(self.host, path, LIGHTBAR[self.mode_name()])
         return pad
+
+    def adopt_extra(self, path, dev):
+        """A controller's touchpad or motion sensors (padnative.classify), if
+        it belongs to one of the controller drivers; else None."""
+        parent, driver = hid_parent(self.host, path)
+        try:
+            caps, props = dev.capabilities(), set(dev.input_props())
+        except (OSError, AttributeError):
+            return None
+        kind = padnative.classify(getattr(dev, 'name', ''), caps, props, driver)
+        if kind not in ('touchpad', 'motion'):
+            return None
+        extra = self.extras[path] = Extra(dev, kind, parent)
+        return extra
+
+    def owner(self, extra):
+        return next((p for p in self.pads.values() if getattr(p, 'parent', None) == extra.parent), None)
 
     def scan(self):
         for path in list_devices():
             if path in self.pads:
                 continue
             try:
-                dev = InputDevice(path)
-                if E.BTN_GAMEPAD not in dev.capabilities().get(E.EV_KEY, []):
-                    dev.close()
+                if path in self.extras:
                     continue
-                self.adopt(path, dev)
+                dev = InputDevice(path)
+                if E.BTN_GAMEPAD in dev.capabilities().get(E.EV_KEY, []):
+                    self.adopt(path, dev)
+                elif not self.adopt_extra(path, dev):
+                    dev.close()
             except OSError:
                 continue
 
     def drop(self, path):
-        pad = self.pads.pop(path, None)
+        pad = self.pads.pop(path, None) or self.extras.pop(path, None)
         self.grabbed.discard(path)
         if pad:
             try:
@@ -1073,6 +1174,17 @@ class Broker:
                     pad.dev.grab(); self.grabbed.add(path)
                 elif not want and path in self.grabbed:
                     pad.dev.ungrab(); self.grabbed.discard(path)
+            except OSError:
+                self.drop(path)
+        # Native mode: the PlayStation touchpad is the page's, not the desktop pointer's.
+        native = self.route() == 'native'
+        for path, extra in list(self.extras.items()):
+            want = native and extra.source.kind == 'touchpad'
+            try:
+                if want and path not in self.grabbed:
+                    extra.dev.grab(); self.grabbed.add(path)
+                elif not want and path in self.grabbed:
+                    extra.dev.ungrab(); self.grabbed.discard(path)
             except OSError:
                 self.drop(path)
 
@@ -1206,6 +1318,8 @@ class Broker:
                 self.mouse_release(code)
             elif mode == 'profile':
                 self.profile_release(BUTTON_NAMES.get(code))
+            elif mode == 'native':
+                self.native.key(pad.source, code, 0)
             return
         if value != 1:
             return
@@ -1235,6 +1349,8 @@ class Broker:
         elif mode == 'profile':
             name = BUTTON_NAMES.get(code)
             self.profile_press(name, self.active.buttons.get(name))
+        elif mode == 'native':
+            self.native.key(pad.source, code, 1)
 
     def mouse_press(self, code):
         if code == E.BTN_NORTH:
@@ -1303,6 +1419,11 @@ class Broker:
         elif code in pad.hat and value:
             self.activity()
         mode = self.route()
+        if mode == 'native':
+            self.native.axis(pad.source, code, value)
+            if code in pad.hat:
+                pad.hat[code] = value
+            return
         if code in pad.hat:
             previous, pad.hat[code] = pad.hat[code], value
             if mode == 'mouse':
@@ -1343,6 +1464,8 @@ class Broker:
 
     def moving(self):
         mode = self.route()
+        if mode == 'native':
+            return self.native.busy()
         if mode == 'profile':
             return any(abs(curve(p.axes[x].value)) > 0 or abs(curve(p.axes[y].value)) > 0
                        for p in self.pads.values() for x, y, _, _ in self.looks())
@@ -1353,6 +1476,20 @@ class Broker:
 
     def tick(self, now):
         dt, self.last_tick = min(0.05, now - self.last_tick), now
+        native = self.route() == 'native'
+        if native != self.native_on:
+            self.native_on = native
+            self.native.reset()  # leaving or pausing: nothing held carries over
+        if native:
+            motions = {}
+            for extra in self.extras.values():
+                owner = self.owner(extra)
+                extra.source.pad = owner
+                if owner is not None and extra.source.kind == 'motion':
+                    motions[id(owner)] = extra.source
+                    extra.source.family = owner.family
+            self.native.tick(now, dt, [(p.source, p) for p in self.pads.values()], motions)
+            return
         if not self.moving():
             self.carry = [0.0, 0.0, 0.0, 0.0]
             self.notches = [0, 0]
@@ -1406,7 +1543,8 @@ class Broker:
         self.timers(now)
         self.sync_grabs()
         self.publish_mode()
-        sources = [p.dev for p in self.pads.values()] + [self.link.server] + list(self.link.clients)
+        sources = ([p.dev for p in self.pads.values()] + [x.dev for x in self.extras.values()]
+                   + [self.link.server] + list(self.link.clients))
         if self.hypr.sock is not None:
             sources.append(self.hypr.sock)
         wait = timeout if timeout is not None else (0.008 if self.moving() else 0.05)
@@ -1434,6 +1572,8 @@ class Broker:
             path = source.path
             pad = self.pads.get(path)
             if not pad:
+                if path in self.extras:
+                    self.extra_events(self.extras[path])
                 continue
             try:
                 for event in source.read():
@@ -1444,6 +1584,25 @@ class Broker:
             except OSError:
                 self.drop(path)
         self.tick(self.clock())
+
+    def extra_events(self, extra):
+        """A touchpad's or motion sensors' events: only native mode uses them."""
+        try:
+            events = extra.dev.read()
+        except OSError:
+            self.drop(extra.dev.path)
+            return
+        if self.route() != 'native':
+            return
+        for event in events:
+            if event.type == E.EV_KEY:
+                if event.value == 1:
+                    self.activity()
+                self.native.key(extra.source, event.code, event.value)
+            elif event.type == E.EV_ABS:
+                self.native.axis(extra.source, event.code, event.value)
+            elif event.type == E.EV_SYN:
+                self.native.syn(extra.source)
 
     def run(self):
         while True:
