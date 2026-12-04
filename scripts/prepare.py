@@ -42,6 +42,8 @@ extra = ['mesa', 'lib32-mesa', 'vulkan-intel', 'vulkan-radeon',
          'lib32-vulkan-icd-loader', 'mesa-utils', 'vulkan-tools', 'python-evdev',
          'nss', 'alsa-lib', 'gtk3', 'libxss', 'libxtst', 'libdrm', 'libxkbcommon',
          'at-spi2-core', 'quickshell', 'xorg-xwayland', 'linux-firmware',
+         # The native home screen's box art is WebP (Qt's image plugins).
+         'qt6-imageformats',
          # The kiosk sign-in browser runs under bwrap with its own policy dir.
          'bubblewrap', 'opencode', 'pciutils', 'python-websocket-client',
          # Verifies signed Spawn Point OTA releases (spawn-update).

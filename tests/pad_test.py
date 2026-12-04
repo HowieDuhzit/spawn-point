@@ -187,6 +187,79 @@ with tempfile.TemporaryDirectory() as tmp:
     assert out['heard'] == 'buzz\n', ('the page\'s buzz goes back to the broker', out)
     assert out['sent2'][-1] == ['spawn-point:pad', False], out
 
+# ---- data.js (native home bridge) under node, with a fake electron --------------------
+DATA = PAD / 'data.js'
+subprocess.run(['node', '--check', str(DATA)], check=True)
+assert "require('./data.js')" in MAIN.read_text()
+FAKE_DATA = r"""
+const Module = require('module');
+const net = require('net');
+const fetched = [], ran = [], loaded = [];
+let ready, routerPresent = true;
+const contents = { isDestroyed: () => false, getURL: () => 'https://www.spawn.co/desktop',
+  executeJavaScript: async (code) => { ran.push(code); return routerPresent; },
+  loadURL: async (u) => { loaded.push(u); } };
+const fake = {
+  app: { whenReady: () => ({ then: (f) => { ready = f; } }), on: () => {} },
+  BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: contents, show() {}, focus() {} }] },
+  session: { defaultSession: { fetch: async (url, opts) => {
+    fetched.push([url, opts.method]);
+    if (url.includes('broken')) return { status: 200, text: async () => '<html>' };
+    return { status: 200, text: async () => JSON.stringify({ ok: true, url, note: 'two\nlines' }) };
+  } } },
+};
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) { return request === 'electron' ? 'electron' : resolve.call(this, request, ...rest); };
+require.cache.electron = { id: 'electron', filename: 'electron', loaded: true, exports: fake };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  const data = require(process.argv[2]);
+  ready();
+  const sock = process.env.XDG_RUNTIME_DIR + '/spawn-point/spawn-data.sock';
+  for (let i = 0; i < 50; i++) { try { require('fs').statSync(sock); break; } catch { await wait(20); } }
+  const mode = require('fs').statSync(sock).mode & 0o777;
+  const c = net.createConnection(sock);
+  let got = '';
+  c.setEncoding('utf8'); c.on('data', (d) => { got += d; });
+  await new Promise((r) => c.on('connect', r));
+  c.write('get a1 /api/discovery/home/rows?surface=desktop\n');
+  c.write('get a2 /api/account/delete\n');           // not allowed
+  c.write('get a3 https://evil.example/api/search\n'); // not a path
+  c.write('get a4 /api/search/../account\n');        // traversal
+  c.write('get a5 /api/search?q=broken\n');          // not JSON
+  c.write('get bad id /api/search\n');               // malformed: ignored
+  c.write('open o1 /@j/the-long-road\n');
+  await wait(300);
+  routerPresent = false;
+  c.write('open o2 /@j/other-game\n');
+  c.write('open o3 /api/account\n');
+  await wait(300);
+  console.log(JSON.stringify({ mode, lines: got.trim().split('\n'), fetched, ran: ran.length, loaded,
+    url: [data.apiUrl('/api/games/live?ids=a,b'), data.apiUrl('/api/social/me'), data.apiUrl('/apix'), data.pageUrl('/library')].map((u) => u && u.href) }));
+  process.exit(0);
+})();
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    (pathlib.Path(tmp) / 'fake-data.js').write_text(FAKE_DATA)
+    env = {'PATH': '/usr/bin:/bin', 'XDG_RUNTIME_DIR': tmp, 'HOME': tmp}
+    result = subprocess.run(['node', str(pathlib.Path(tmp) / 'fake-data.js'), str(DATA)], env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out['mode'] == 0o600, out
+    lines = {l.split(' ', 1)[0]: l for l in out['lines']}
+    a1 = lines['a1'].split(' ', 2)
+    assert a1[1] == '200' and json.loads(a1[2])['url'] == 'https://www.spawn.co/api/discovery/home/rows?surface=desktop', lines
+    assert '\n' not in lines['a1'], 'one line per answer'
+    for refused in ('a2', 'a3', 'a4', 'a5'):
+        assert lines[refused] == f'{refused} 0 null', (refused, lines)
+    assert out['fetched'] == [['https://www.spawn.co/api/discovery/home/rows?surface=desktop', 'GET'],
+                              ['https://www.spawn.co/api/search?q=broken', 'GET']], out['fetched']
+    assert [lines['o1'], lines['o2'], lines['o3']] == ['o1 ok', 'o2 ok', 'o3 error'], out['lines']
+    assert out['ran'] == 2 and out['loaded'] == ['https://www.spawn.co/@j/other-game'], out
+    assert out['url'] == ['https://www.spawn.co/api/games/live?ids=a,b', 'https://www.spawn.co/api/social/me', None,
+                          'https://www.spawn.co/library'], out['url']
+
 # ---- preload.js in headless Chromium --------------------------------------------------
 FIXTURE = '''<!doctype html><html><head><meta charset="utf-8"><style>
 body { margin: 0; background: #111; color: #eee; font: 16px sans-serif; }

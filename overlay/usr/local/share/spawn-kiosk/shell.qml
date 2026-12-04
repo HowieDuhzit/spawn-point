@@ -717,6 +717,7 @@ ShellRoot {
         const r = [];
         if (page === "main") {
             r.push({ key: "resume", label: "return to game", kind: "nav" });
+            r.push({ key: "home", label: "home", kind: "nav", detail: "spawn's games" });
             if (accountState.browser_open) r.push({ key: "account-cancel", label: "cancel sign-in", kind: "nav", detail: "select button" });
             if (updateNeedsRestart) r.push({ key: "update-restart", label: "restart to finish updating", kind: "danger" });
             else if (updateAvailable) r.push({ key: "update-apply", label: "install updates", kind: "nav", detail: updateHeadline() });
@@ -957,6 +958,7 @@ ShellRoot {
         if (row.kind === "cycle") { cycle(row, 1); return; }
         switch (row.key) {
         case "resume": opened = false; return;
+        case "home": opened = false; openHome(); return;
         case "settings": case "wifi": case "bluetooth": case "audio": case "account": case "about": case "controller":
         case "display": case "power": case "updates": case "system": case "controller-games":
             push(row.key); return;
@@ -1082,6 +1084,7 @@ ShellRoot {
         const r = [];
         if (sink && sink.audio) r.push({ key: "q-volume", label: "volume", kind: "slider", value: sink.audio.muted ? 0 : sink.audio.volume });
         else r.push({ kind: "info", label: "volume  no audio output" });
+        r.push({ key: "q-home", label: "home", kind: "nav", detail: "spawn's games" });
         if (updateNeedsRestart) r.push({ key: "q-updates", label: "restart to finish updating", kind: "nav" });
         else if (updateAvailable) r.push({ key: "q-updates", label: "updates ready", kind: "nav", detail: updateHeadline() });
         r.push({ key: "q-wifi", label: "wi-fi", kind: "nav", detail: wifiStatus() });
@@ -1118,6 +1121,7 @@ ShellRoot {
         if (row.key === "q-wifi") openPage("wifi");
         else if (row.key === "q-updates") openPage("updates");
         else if (row.key === "q-menu") { setQuick(false); if (!opened) toggle(); }
+        else if (row.key === "q-home") { setQuick(false); openHome(); }
         else if (row.key === "q-volume") adjust(row, 1);
         else activate(row);
     }
@@ -1357,15 +1361,155 @@ ShellRoot {
         else if (key === "left" || key === "right") { pending = ""; adjust(rows[selected], key === "left" ? -1 : 1); }
         else if (key === "accept") activate(rows[selected]);
     }
+    // ---- native home (dev branch) --------------------------------------------
+    // Spawn's games drawn by the console itself: the shelves of spawn.co's own
+    // home page, top and new, read through Spawn (spawn-pad/data.js answers on
+    // spawn-data.sock with Spawn's session; nothing here signs in or keeps
+    // tokens). Picking a game shows its page in Spawn, which runs it. Every
+    // failure falls back to Spawn's own website: B closes the home screen.
+    readonly property bool homeAtStart: true
+    property bool homeOpen: homeAtStart
+    property string homeTab: "home"
+    readonly property var homeTabs: ["home", "top", "new"]
+    property var homeRows: []          // [{ label, cards: [card] }]
+    property int homeRow: 0            // -1: the tab bar
+    property var homeCols: []
+    property string homeState: "waiting"   // waiting | loading | ready | error
+    property string homeError: ""
+    property var livePlayers: ({})
+    property var dataWaiting: ({})
+    property int dataSeq: 0
+    readonly property var homeLinks: [
+        { link: true, name: "library", href: "/library", note: "games you liked and played" },
+        { link: true, name: "search", href: "/?search=1", note: "find a game or a maker" },
+        { link: true, name: "make a game", href: "/create", note: "spawn's maker" },
+        { link: true, name: "the website", href: "", note: "spawn as it is, with native controls" }
+    ]
+    readonly property var homeCard: {
+        const row = homeRows[homeRow];
+        return row ? row.cards[Math.min(homeCols[homeRow] || 0, row.cards.length - 1)] || null : null;
+    }
+    function gameCard(game): var {
+        if (!game || typeof game !== "object") return null;
+        const g = game.games || {}, maker = game.profiles || {}, copy = game.box_copy || {};
+        if (!g.name || !g.adventure_name || !maker.username) return null;
+        return { appId: String(game.app_id || ""), name: String(g.name), maker: String(maker.username),
+                 art: String(game.custom_thumbnail_url || game.og_image_url || ""),
+                 href: "/@" + encodeURIComponent(maker.username) + "/" + encodeURIComponent(g.adventure_name),
+                 headline: String(copy.headline || ""), blurb: String(copy.blurb || g.description || ""),
+                 genres: (Array.isArray(game.genre_tags) ? game.genre_tags : []).slice(0, 3).map(String),
+                 plays: Number(game.play_count) || 0, likes: Number(game.like_count) || 0 };
+    }
+    function cardsOf(list): var { return (Array.isArray(list) ? list : []).map(c => gameCard(c && c.game)).filter(c => c); }
+    function dataGet(path: string, done): void {
+        if (!spawnData.connected) { done(0, null); return; }
+        const id = "q" + (++dataSeq);
+        const waiting = Object.assign({}, dataWaiting); waiting[id] = done; dataWaiting = waiting;
+        spawnData.write("get " + id + " " + path + "\n"); spawnData.flush();
+    }
+    function onDataLine(line: string): void {
+        const first = line.indexOf(" "), second = line.indexOf(" ", first + 1);
+        const id = line.slice(0, first), done = dataWaiting[id];
+        if (!done) return;
+        const waiting = Object.assign({}, dataWaiting); delete waiting[id]; dataWaiting = waiting;
+        if (second < 0) { done(line.slice(first + 1) === "ok" ? 200 : 0, null); return; }
+        let body = null;
+        try { body = JSON.parse(line.slice(second + 1)); } catch (e) { }
+        done(parseInt(line.slice(first + 1, second)) || 0, body);
+    }
+    function loadHome(): void {
+        if (!spawnData.connected) { homeState = "waiting"; return; }
+        homeState = "loading"; homeError = "";
+        const tab = homeTab;
+        const finish = (rows) => {
+            if (tab !== homeTab) return;
+            if (tab === "home") rows.push({ label: "more", cards: homeLinks });
+            if (rows.length === 0 || (tab !== "home" && rows.every(r => !r.cards.length))) { homeState = "error"; homeError = "spawn didn't send any games."; return; }
+            homeRows = rows; homeCols = rows.map(() => 0); homeRow = 0; homeState = "ready";
+            loadPlayers();
+        };
+        if (tab === "home") dataGet("/api/discovery/home/rows?surface=desktop", (status, body) => {
+            if (status !== 200 || !body || !Array.isArray(body.rows)) { homeState = "error"; homeError = "couldn't reach spawn's games."; return; }
+            finish(body.rows.map(r => ({ label: String(r.label || ""), cards: cardsOf(r.cards) })).filter(r => r.cards.length));
+        });
+        else dataGet("/api/discovery/tab?filter=" + tab + "&offset=0&surface=desktop", (status, body) => {
+            const cards = status === 200 && body && body.view ? cardsOf(body.view.cards) : null;
+            if (!cards) { homeState = "error"; homeError = "couldn't reach spawn's games."; return; }
+            const rows = [];
+            for (let i = 0; i < cards.length; i += 8) rows.push({ label: i === 0 ? String(body.view.headerMeta || tab) : "", cards: cards.slice(i, i + 8) });
+            finish(rows);
+        });
+    }
+    function loadPlayers(): void {
+        const ids = [];
+        for (const row of homeRows) for (const c of row.cards) if (c.appId && ids.indexOf(c.appId) < 0 && ids.length < 60) ids.push(c.appId);
+        if (!ids.length) return;
+        dataGet("/api/games/live?ids=" + ids.join(","), (status, body) => {
+            if (status === 200 && body && body.counts && typeof body.counts === "object") livePlayers = body.counts;
+        });
+    }
+    function openHome(): void {
+        homeOpen = true;
+        if (homeState !== "ready") loadHome();
+    }
+    function homeGo(card): void {
+        if (!card) return;
+        if (card.link && !card.href) { homeOpen = false; return; }
+        if (!spawnData.connected) { homeError = "spawn isn't running yet."; return; }
+        const id = "o" + (++dataSeq), path = card.href;
+        const waiting = Object.assign({}, dataWaiting);
+        waiting[id] = (status) => { if (status !== 200) { homeOpen = true; homeError = "couldn't open " + card.name + "."; } };
+        dataWaiting = waiting;
+        spawnData.write("open " + id + " " + path + "\n"); spawnData.flush();
+        homeOpen = false;
+    }
+    function homeInput(key: string): void {
+        homeError = homeState === "error" ? homeError : "";
+        if (key === "back") { homeOpen = false; return; }
+        if (homeRow < 0) {
+            const i = homeTabs.indexOf(homeTab);
+            if (key === "left" || key === "right") {
+                const next = homeTabs[(i + (key === "left" ? -1 : 1) + homeTabs.length) % homeTabs.length];
+                if (next !== homeTab) { homeTab = next; homeRows = []; loadHome(); }
+            } else if (key === "down" || key === "accept") { if (homeRows.length) homeRow = 0; }
+            return;
+        }
+        if (homeState !== "ready") { if (key === "up") homeRow = -1; else if (key === "accept") loadHome(); return; }
+        const row = homeRows[homeRow];
+        if (key === "up") homeRow = homeRow - 1;
+        else if (key === "down") homeRow = Math.min(homeRows.length - 1, homeRow + 1);
+        else if (key === "left" || key === "right") {
+            const cols = homeCols.slice();
+            cols[homeRow] = Math.max(0, Math.min(row.cards.length - 1, (cols[homeRow] || 0) + (key === "left" ? -1 : 1)));
+            homeCols = cols;
+        } else if (key === "accept") homeGo(homeCard);
+    }
+    Socket {
+        id: spawnData
+        path: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/0") + "/spawn-point/spawn-data.sock"
+        parser: SplitParser { onRead: data => root.onDataLine(data) }
+        onConnectedChanged: {
+            if (connected && root.homeState !== "ready") root.loadHome();
+            if (!connected) { for (const id in root.dataWaiting) root.dataWaiting[id](0, null); root.dataWaiting = {}; }
+        }
+    }
+    // Spawn starts after the shell, and restarts with each update: keep reconnecting.
+    Timer { interval: 2000; running: !spawnData.connected; repeat: true; triggeredOnStart: true; onTriggered: spawnData.connected = true }
+
     IpcHandler {
         target: "console"
         // Both report whether the menu is open afterwards, so the gamepad
         // broker knows when to grab and release controllers.
-        function toggle(): bool { root.toggle(); return root.opened; }
-        function input(key: string): bool { root.input(key); return root.opened; }
+        // The native home screen holds the controller like the menu does.
+        function toggle(): bool { root.toggle(); return root.opened || root.homeOpen; }
+        function input(key: string): bool { if (root.opened) root.input(key); else if (root.homeOpen) root.homeInput(key); return root.opened || root.homeOpen; }
         function open(): bool { if (!root.opened) root.toggle(); return root.opened; }
         function close(): bool { if (root.opened) root.toggle(); return root.opened; }
-        function isOpen(): bool { return root.opened; }
+        function isOpen(): bool { return root.opened || root.homeOpen; }
+        function home(): bool { root.opened = false; root.openHome(); return root.homeOpen; }
+        function isHomeOpen(): bool { return root.homeOpen; }
+        function homeDump(): string { return root.homeState + "|" + root.homeTab + "|" + root.homeRow + "|" + (root.homeCard ? root.homeCard.name : "") + "|"
+                                           + root.homeRows.map(r => r.label + ":" + r.cards.map(c => c.name).join(",")).join(";") + "|" + root.homeError; }
         function page(): string { return root.page; }
         // Opens main > settings > name; false for an unknown page.
         function openPage(name: string): bool { return root.openPage(name); }
@@ -1681,6 +1825,147 @@ ShellRoot {
                     implicitWidth: 230; implicitHeight: 38; radius: 5; color: "#131314"; border.color: "#1d96a0"
                     Text { anchors.centerIn: parent; text: "cancel · select button"; color: "#fafafa"; font.family: pixel.name; font.pixelSize: 12 }
                     MouseArea { anchors.fill: parent; onClicked: root.accountAction("cancel") }
+                }
+            }
+        }
+    }
+    // The native home screen: under the menu, over Spawn.
+    PanelWindow {
+        id: homeWindow
+        visible: root.homeOpen || homeFade.running
+        anchors { top: true; bottom: true; left: true; right: true }
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Top
+        WlrLayershell.namespace: "spawn-home"
+        WlrLayershell.keyboardFocus: root.homeOpen && !root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+        Rectangle {
+            id: homeScene
+            anchors.fill: parent
+            color: "#070708"
+            opacity: root.homeOpen ? 1 : 0
+            Behavior on opacity { NumberAnimation { id: homeFade; duration: 180 } }
+            focus: root.homeOpen && !root.opened
+            Keys.onPressed: event => {
+                const key = ({ [Qt.Key_Up]: "up", [Qt.Key_Down]: "down", [Qt.Key_Left]: "left", [Qt.Key_Right]: "right",
+                               [Qt.Key_Return]: "accept", [Qt.Key_Enter]: "accept", [Qt.Key_Space]: "accept", [Qt.Key_Escape]: "back" })[event.key];
+                if (key) { root.homeInput(key); event.accepted = true; }
+            }
+            // Backdrop: the chosen game's art, dimmed.
+            Image {
+                anchors.fill: parent
+                source: root.homeCard && !root.homeCard.link ? root.homeCard.art : ""
+                fillMode: Image.PreserveAspectCrop; asynchronous: true; opacity: 0.18
+                sourceSize.width: 960
+            }
+            ColumnLayout {
+                anchors { fill: parent; leftMargin: 72; rightMargin: 72; topMargin: 48; bottomMargin: 36 }
+                spacing: 20
+                RowLayout {
+                    spacing: 28
+                    Image { source: "spawn-logo-1.svg"; sourceSize.width: 30; sourceSize.height: 35; smooth: false; Layout.preferredWidth: 30; Layout.preferredHeight: 35 }
+                    Repeater {
+                        model: root.homeTabs
+                        Text {
+                            required property string modelData
+                            readonly property bool chosen: root.homeTab === modelData
+                            text: modelData
+                            color: chosen ? (root.homeRow < 0 ? "#1d96a0" : "#f3f5f6") : "#8d8d91"
+                            font.family: pixel.name; font.pixelSize: 26; font.underline: chosen && root.homeRow < 0
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text { text: Qt.formatTime(new Date(root.clock), "h:mm"); color: "#8d8d91"; font.family: pixel.name; font.pixelSize: 22 }
+                }
+                // The chosen game.
+                ColumnLayout {
+                    // Layouts fill by default; this one keeps its size so the shelves get the rest.
+                    Layout.fillWidth: true; Layout.fillHeight: false
+                    Layout.preferredHeight: 210; Layout.maximumHeight: 210
+                    spacing: 8
+                    Text {
+                        text: root.homeState === "ready" ? (root.homeCard ? root.homeCard.name : "")
+                            : root.homeState === "error" ? "spawn's games aren't loading" : root.homeState === "loading" ? "loading…" : "waiting for spawn…"
+                        color: "#f3f5f6"; font.family: pixel.name; font.pixelSize: 44; elide: Text.ElideRight; Layout.fillWidth: true
+                    }
+                    Text {
+                        visible: text !== ""
+                        text: !root.homeCard || root.homeState !== "ready" ? (root.homeState === "error" ? root.homeError + " press A to try again, or B for the website." : "")
+                            : root.homeCard.link ? root.homeCard.note
+                            : "@" + root.homeCard.maker + (root.homeCard.genres.length ? "  ·  " + root.homeCard.genres.join(" · ") : "")
+                              + (root.livePlayers[root.homeCard.appId] ? "  ·  " + root.livePlayers[root.homeCard.appId] + " playing now" : "")
+                        color: "#1d96a0"; font.family: pixel.name; font.pixelSize: 18
+                    }
+                    Text {
+                        visible: !!root.homeCard && !root.homeCard.link && root.homeState === "ready"
+                        text: root.homeCard ? (root.homeCard.headline ? root.homeCard.headline.toLowerCase() + "\n" : "") + root.homeCard.blurb : ""
+                        color: "#d4d4d5"; font.family: reading.name; font.pixelSize: 18; wrapMode: Text.WordWrap
+                        maximumLineCount: 4; elide: Text.ElideRight; Layout.fillWidth: true; Layout.maximumWidth: 1000
+                    }
+                    Text {
+                        visible: root.homeError !== "" && root.homeState === "ready"
+                        text: root.homeError; color: "#e06c75"; font.family: pixel.name; font.pixelSize: 16
+                    }
+                    Item { Layout.fillHeight: true }
+                }
+                // Shelves.
+                ListView {
+                    id: shelves
+                    Layout.fillWidth: true; Layout.fillHeight: true
+                    clip: true; interactive: false; spacing: 18
+                    model: root.homeRows
+                    currentIndex: Math.max(0, root.homeRow)
+                    highlightRangeMode: ListView.ApplyRange; preferredHighlightBegin: 0; preferredHighlightEnd: 290
+                    highlightMoveDuration: 160
+                    delegate: ColumnLayout {
+                        id: shelf
+                        required property int index
+                        required property var modelData
+                        width: shelves.width
+                        spacing: 8
+                        Text { visible: text !== ""; text: shelf.modelData.label; color: shelf.index === root.homeRow ? "#f3f5f6" : "#8d8d91"; font.family: pixel.name; font.pixelSize: 18 }
+                        ListView {
+                            id: cards
+                            Layout.fillWidth: true; Layout.preferredHeight: 236
+                            orientation: ListView.Horizontal; clip: false; interactive: false; spacing: 16
+                            model: shelf.modelData.cards
+                            currentIndex: root.homeCols[shelf.index] || 0
+                            highlightRangeMode: ListView.ApplyRange; preferredHighlightBegin: 0; preferredHighlightEnd: width - 200
+                            highlightMoveDuration: 160
+                            delegate: Rectangle {
+                                id: tile
+                                required property int index
+                                required property var modelData
+                                readonly property bool current: shelf.index === root.homeRow && index === (root.homeCols[shelf.index] || 0)
+                                width: 184; height: 230; radius: 8
+                                color: "#131314"; border.width: current ? 3 : 1; border.color: current ? "#1d96a0" : "#252526"
+                                scale: current ? 1.04 : 1
+                                Behavior on scale { NumberAnimation { duration: 120 } }
+                                Image {
+                                    id: art
+                                    anchors { fill: parent; margins: 3 }
+                                    source: tile.modelData.art || ""
+                                    fillMode: Image.PreserveAspectFit; asynchronous: true; cache: true
+                                    sourceSize.width: 368
+                                }
+                                // Text when there's no art, or it can't be shown (no WebP plugin).
+                                Text {
+                                    visible: art.status !== Image.Ready
+                                    anchors { fill: parent; margins: 14 }
+                                    text: tile.modelData.name; color: "#f3f5f6"; wrapMode: Text.WordWrap
+                                    verticalAlignment: Text.AlignBottom; font.family: pixel.name; font.pixelSize: tile.modelData.link ? 22 : 17
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: { root.homeRow = shelf.index; const cols = root.homeCols.slice(); cols[shelf.index] = tile.index; root.homeCols = cols; root.homeGo(tile.modelData); }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: "↑ ↓ shelves    ← → games    A play    B the website    guide menu"
+                    color: "#8d8d91"; font.family: pixel.name; font.pixelSize: 13
                 }
             }
         }

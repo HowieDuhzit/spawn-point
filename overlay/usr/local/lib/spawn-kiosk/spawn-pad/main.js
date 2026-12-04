@@ -77,6 +77,13 @@ ipcMain.on(CHANNEL + '-buzz', () => {
   if (broker) broker.write('buzz\n');
 });
 
+// The native home screen's window onto Spawn (dev branch): see data.js.
+try {
+  require('./data.js');
+} catch (error) {
+  console.error('[spawn-point] native home data unavailable:', error && error.message);
+}
+
 // Before Spawn's own ready handlers run (this file is loaded first), so the
 // preload is in place before the first page loads.
 app.whenReady().then(() => {

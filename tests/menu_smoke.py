@@ -101,6 +101,8 @@ SEAMS = {
              'readonly property var sink: ({ id: -1, description: "fixture speakers", audio: { volume: 0.5, muted: false } })'),
     # Same countdown logic, shorter wait.
     'countdown': ('readonly property int displayConfirmSeconds: 15', 'readonly property int displayConfirmSeconds: 2'),
+    # The menu checks start with the native home screen closed; its own section opens it.
+    'home': ('readonly property bool homeAtStart: true', 'readonly property bool homeAtStart: false'),
 }
 for name, (anchor, replacement) in SEAMS.items():
     if original.count(anchor) != 1:
@@ -127,7 +129,7 @@ for target in re.findall(r'execDetached\(\[\s*"([^"]+)"', qml):
         raise SystemExit(f'menu_smoke: detached launch of {target}; refusing to run')
 # Sockets (controller, ime, speak), the account status file, voice.json and
 # speak.json only reach the private runtime dir set below.
-if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 6 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', '').replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"', ''):
+if qml.count('Quickshell.env("XDG_RUNTIME_DIR")') != 7 or 'path: "/' in qml.replace('path: "/etc/hostname"', '').replace('path: "/opt/spawn/spawn-desktop.desktop"', '').replace('path: "/usr/local/share/spawn-kiosk/ota/release.json"', '').replace('path: "/usr/local/share/spawn-kiosk/voice/wake-words.json"', ''):
     raise SystemExit('menu_smoke: unexpected socket or file path in the fixture; refusing to run')
 qml = qml.replace('    PanelWindow {', '    FloatingWindow {')
 # The wake-word list is read-only data: read the repo's copy.
@@ -152,6 +154,8 @@ qml = qml.replace('    function page(): string { return root.page; }',
                   '        function kbShot(name: string): void { keyboardSurface.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
                   '        function quickShot(): void { ' + grab('quickSurface', 'quick-panel') + '; }\n'
                   '        function toastShot(name: string): void { toastSurface.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
+                  '        function homeGeom(): string { return shelves.count + " " + Math.round(shelves.y) + " " + Math.round(shelves.height) + " " + Math.round(shelves.contentHeight) + " " + (shelves.itemAtIndex(0) ? Math.round(shelves.itemAtIndex(0).height) + "/" + Math.round(shelves.itemAtIndex(0).width) : "none"); }\n'
+                  '        function homeShot(name: string): void { homeScene.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
                   '        function shot(name: string): void { scene.grabToImage(result => result.saveToFile("' + str(shots) + '/" + name + ".png")); }\n'
                   '        function rowDump(): string { return JSON.stringify(root.rows.map(r => [r.kind, r.label, (r.detail || "") + (r.display ? " " + r.display : ""), r.key || ""])); }\n'
                   '        function quickDump(): string { return JSON.stringify(root.quickRows.map(r => [r.kind, r.label, r.detail || "", r.key || ""])); }\n'
@@ -201,7 +205,8 @@ class FakeServer:
             *lines, buf = buf.split(b'\n')
             for l in lines:
                 self.received.append(l.decode())
-                if l.decode() in self.replies: conn.sendall(self.replies[l.decode()].encode())
+                reply = self.replies(l.decode()) if callable(self.replies) else self.replies.get(l.decode())
+                if reply: conn.sendall(reply.encode())
     def say(self, line):
         for c in self.clients: c.sendall((line + '\n').encode())
     def close(self): self.server.close()
@@ -215,6 +220,24 @@ def said(kind=None):
     lines = [json.loads(l) for l in speaker.received]
     return [l for l in lines if kind is None or l['kind'] == kind]
 received, broker_say = broker.received, broker.say
+# A fake Spawn data bridge (spawn-pad/data.js): canned shelves shaped like spawn.co's.
+def card(name, maker, slug, app):
+    return {'game': {'app_id': app, 'games': {'name': name, 'adventure_name': slug, 'description': name + ' description'},
+                     'profiles': {'username': maker}, 'box_copy': {'headline': 'Hunt folded lords', 'blurb': name + ' blurb'},
+                     'genre_tags': ['action', 'shooter'], 'custom_thumbnail_url': ''}}
+HOME_ROWS = {'rows': [{'label': 'staff picks', 'cards': [card('Paper Falls', '117', 'paper-falls', 'a1'), {'game': {'games': {}}},
+                                                         card('The Long Road', 'j', 'the-long-road', 'a2')]},
+                      {'label': 'empty', 'cards': []}, {'label': 'new', 'cards': [card('Fern', 'k', 'fern', 'a3')]}]}
+def data_reply(line):
+    verb, rid, path = line.split(' ', 2)
+    if verb == 'open': return f'{rid} ok\n'
+    if path.startswith('/api/discovery/home/rows'): body = HOME_ROWS
+    elif path.startswith('/api/discovery/tab?filter=top'):
+        body = {'ok': True, 'view': {'headerMeta': 'best first', 'cards': [card(f'Top {i}', 'm', f't{i}', f'b{i}') for i in range(10)]}}
+    elif path.startswith('/api/games/live'): body = {'ok': True, 'counts': {'a2': 7}}
+    else: return f'{rid} 0 null\n'
+    return f'{rid} 200 {json.dumps(body)}\n'
+data = FakeServer('spawn-data.sock', '', data_reply)
 env = dict(os.environ, QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', XDG_RUNTIME_DIR=str(runtime))
 log = (root / 'logs/menu-smoke.log').open('w')
 process = subprocess.Popen(['qs', '-p', str(fixture / 'shell.qml')], env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -265,7 +288,7 @@ try:
     time.sleep(.8)
     assert (root / 'output/console-menu-preview.png').stat().st_size > 1000
     # Settings: every page renders from live state, and back returns level by level.
-    call('input', 'down')
+    goto('settings')
     call('input', 'accept')
     assert call('page') == 'settings'
     pages = ['wifi', 'bluetooth', 'audio', 'controller', 'display', 'power', 'updates', 'system', 'account', 'about']
@@ -671,6 +694,44 @@ try:
     cancels = seam_calls('account').count(['cancel'])
     broker_say('select'); time.sleep(.5)
     assert seam_calls('account').count(['cancel']) == cancels, 'Select with no sign-in open does nothing'
+
+    # Native home (dev): Spawn's shelves drawn by the shell, read through spawn-data.sock.
+    assert 'readonly property bool homeAtStart: true' in original, 'the home screen is the first thing shown'
+    assert call('isHomeOpen') in ('false', '0') and call('isOpen') in ('false', '0')
+    assert is_true(call('home')) and is_true(call('isOpen')), 'the home screen holds the controller like the menu'
+    shelves = 'staff picks:Paper Falls,The Long Road;new:Fern;more:library,search,make a game,the website'
+    wait(lambda: call('homeDump') == f'ready|home|0|Paper Falls|{shelves}|', 'home shelves (unusable cards and empty shelves dropped)')
+    assert any(l.startswith('get ') and '/api/games/live?ids=a1,a2,a3' in l for l in data.received), data.received
+    call('input', 'right')
+    wait(lambda: '|0|The Long Road|' in call('homeDump'), 'right moves along a shelf')
+    call('input', 'right')
+    assert '|0|The Long Road|' in call('homeDump'), 'stops at the end of a shelf'
+    count, _, height, _, first = call('homeGeom').split(' ')
+    assert count == '3' and int(height) > 300 and first.split('/')[0] != '0', ('shelves get the screen below the details', call('homeGeom'))
+    call('homeShot', 'home'); time.sleep(.6)
+    call('input', 'accept')
+    wait(lambda: any(l.startswith('open ') for l in data.received), 'picking a game opens it in Spawn')
+    assert [l.split(' ', 2)[2] for l in data.received if l.startswith('open ')] == ['/@j/the-long-road']
+    wait(lambda: call('isHomeOpen') in ('false', '0') and call('isOpen') in ('false', '0'), 'home closes; the controller goes back to Spawn')
+    # The quick panel and the main menu bring it back.
+    assert ['nav', 'home', "spawn's games", 'q-home'] in json.loads(call('quickDump'))
+    call('open')
+    assert '"home","spawn\'s games","home"' in call('rowDump'), call('rowDump')
+    goto('home'); call('input', 'accept')
+    wait(lambda: is_true(call('isHomeOpen')) and call('page') == 'main' and is_true(call('isOpen')), 'main menu opens home')
+    for key, want in (('down', '|1|Fern|'), ('down', '|2|library|'), ('down', '|2|library|'), ('up', '|1|Fern|')):
+        call('input', key); wait(lambda: want in call('homeDump'), f'{key} -> {want}')
+    call('input', 'up'); call('input', 'up')
+    assert '|-1|' in call('homeDump'), 'up from the first shelf reaches the tabs'
+    call('input', 'right')
+    wait(lambda: call('homeDump').startswith('ready|top|0|Top 0|best first:Top 0,Top 1,Top 2,Top 3,Top 4,Top 5,Top 6,Top 7;:Top 8,Top 9|'), 'top tab')
+    call('input', 'up'); call('input', 'right')
+    wait(lambda: call('homeDump').startswith('error|new|'), 'a failed shelf says so')
+    assert "couldn't reach spawn's games." in call('homeDump')
+    call('homeShot', 'home-error'); time.sleep(.6)
+    call('input', 'back')
+    wait(lambda: call('isHomeOpen') in ('false', '0'), 'B leaves for the website')
+    data.close()
 
     # Nothing reached a seam except what the test drove.
     assert {c[0] for c in seam_calls('display')} <= {'list', 'apply', 'revert'}
