@@ -61,6 +61,10 @@ text/html=spawn-browser.desktop
 x-scheme-handler/spawn=spawn-desktop.desktop
 MIME
 chown spawn:spawn /home/spawn/.config/mimeapps.list
+# Index them (mimeinfo.cache): the desktop portal, which Chromium uses for
+# spawn:// links, offers only indexed apps. spawn-launch keeps it current.
+update-desktop-database /home/spawn/.local/share/applications
+chown spawn:spawn /home/spawn/.local/share/applications/mimeinfo.cache
 systemctl enable sddm.service
 # Feature setup steps ship as snippets in the payload, one file per feature, run in
 # name order with this script's strict mode. Each must be idempotent.

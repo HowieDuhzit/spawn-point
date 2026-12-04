@@ -35,6 +35,12 @@ else
   [[ $pending == spawn:* ]] && args=("$pending")
   # Keep spawn:// on the kiosk handler if a Spawn update changed its registration.
   /usr/bin/python3 -I "$lib" ensure-handler || true
+  # The desktop portal, which Chromium uses to open spawn:// links, offers only
+  # apps in the applications index (mimeinfo.cache): without one it shows "No
+  # apps available" instead of handing the sign-in back to Spawn.
+  apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  grep -qs '^x-scheme-handler/spawn=.*spawn-desktop\.desktop' "$apps/mimeinfo.cache" ||
+    update-desktop-database "$apps" 2>/dev/null || true
 fi
 cd /opt/spawn
 export APPDIR=/opt/spawn
