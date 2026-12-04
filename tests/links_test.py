@@ -452,6 +452,8 @@ assert './spawn-desktop --ozone-platform=wayland --class=Spawn "${extra_flags[@]
 assert "ExecStopPost=/usr/local/bin/spawn-launch --stop" in (ROOT / "overlay/etc/systemd/user/spawn-app.service").read_text()
 assert all(f in launch for f in IME) and "Extra Chromium/Electron flags go here" in launch
 assert "/usr/bin/python3 -I" in (BIN / "spawn-open-link").read_text()
+assert 'update-desktop-database "$apps"' in launch and "mimeinfo.cache" in launch
+assert "update-desktop-database /home/spawn/.local/share/applications" in (ROOT / "scripts/configure-target.sh").read_text()
 for tool in ("spawn-open-link", "spawn-browser", "spawn-launch"):
     assert os.stat(BIN / tool).st_mode & 0o111, tool
 mime = (ROOT / "overlay/usr/local/share/spawn-kiosk/applications/spawn-desktop.desktop").read_text()

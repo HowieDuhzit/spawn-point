@@ -87,3 +87,7 @@ No pane URL watcher was built. If the VM round trip shows the pane only navigati
 - Blocked: `file:///etc/passwd`, `chrome://settings`, DevTools (Ctrl+Shift+I), downloads, and `https://example.com`.
 - The admin's Chromium shows no Spawn Point policy at `chrome://policy`.
 - Offline boot shows Settings → Wi-Fi, and connecting continues to Spawn.
+
+## The portal needs the applications index (1.0.16)
+
+Chromium opens `spawn://` through the desktop portal (OpenURI) when a session bus is present. The portal offers only apps in the applications index (`mimeinfo.cache`), not apps that are merely the mimeapps.list default. The kiosk's `~/.local/share/applications` had no index, so the hand-off after sign-in showed GTK's "Open With… No Apps available". `configure-target.sh` now builds the index at install, and `spawn-launch` rebuilds it before each start when it doesn't list `spawn-desktop.desktop` (covers consoles updated over the air and factory resets). Confirmed in the desktop VM on 2026-12-04: a full Google sign-in reached Spawn (`Protocol URL: spawn://…`) with no portal dialog.
