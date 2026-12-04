@@ -42,7 +42,7 @@ L.SYSTEM = None
 # ------------------------------------------------------------------ policy
 policy = json.loads(POLICY.read_text())
 assert policy["URLBlocklist"][0] == "*" and {"file://*", "chrome://*", "javascript://*", "devtools://*"} <= set(policy["URLBlocklist"])
-assert policy["URLAllowlist"] == ["accounts.google.com", "accounts.youtube.com", "spawn.co", "localhost", "127.0.0.1", "fbatattkftnlxclfnuew.supabase.co"]
+assert policy["URLAllowlist"] == ["accounts.google.com", "accounts.youtube.com", "spawn.co", "localhost", "127.0.0.1", "fbatattkftnlxclfnuew.supabase.co", "spawn:*"]
 assert not any(a.startswith(("file:", "chrome")) for a in policy["URLAllowlist"])
 assert policy["DeveloperToolsAvailability"] == 2
 assert policy["DownloadRestrictions"] == 3

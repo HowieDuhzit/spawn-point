@@ -56,6 +56,7 @@ Only this process tree sees the kiosk policy directory as `/etc/chromium/policie
 Policy (`browser/policies/managed/spawn-point-kiosk.json`):
 - `URLBlocklist` is `*` plus explicit `file://*`, `chrome://*`, `chrome-untrusted://*`, `devtools://*` and `javascript://*`.
 - `URLAllowlist` allows `accounts.google.com`, `accounts.youtube.com` (Google's SetSID step during sign-in), `spawn.co` and its subdomains, and `localhost` and `127.0.0.1` (tests).
+- `URLAllowlist` also allows `spawn:*`. `URLBlocklist` `*` covers custom schemes too, so without it Chromium showed "This page is blocked. Your organization doesn't allow you to view this site" when Spawn's `/desktop-connect` page handed the finished sign-in to the app as a `spawn://` link (reported 2026-12-04; reproduced with headless Chromium under the kiosk policy: blocked without the entry, handed to `xdg-open` with it).
 - `DeveloperToolsAvailability` 2, `DownloadRestrictions` 3, `AllowFileSelectionDialogs` false.
 - Browser-level sign-in, sync, the password manager, incognito, guest and add-person are all off, and extension installs are blocked.
 - The `AutoLaunchProtocolsFromOrigins` rule stays, so spawn.co can open `spawn://` with no prompt.
